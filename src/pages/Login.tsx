@@ -2,10 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../types/AuthContext';
 import { 
-  supabase, 
-  isSupabaseConfigured as checkIsSupabaseConfigured 
-} from '../lib/supabase';
-import { 
   Smartphone, 
   Eye, 
   EyeOff, 
@@ -64,7 +60,7 @@ export default function Login() {
 
   const passwordInputRef = useRef<HTMLInputElement>(null);
 
-  const { login, enterOfflineMode } = useAuth();
+  const { login, signUp } = useAuth();
   const navigate = useNavigate();
   const [isLoading, setIsLoading] = useState(false);
 
@@ -127,8 +123,6 @@ export default function Login() {
     }
   }, [isUsingSavedUser]);
 
-  const isSupabaseConfigured = checkIsSupabaseConfigured();
-
   const handleSwitchAccount = () => {
     setIsUsingSavedUser(false);
     setEmail('');
@@ -169,75 +163,31 @@ export default function Login() {
     setIsLoading(true);
     persistUserPreference(effectiveEmail);
 
-    // If Supabase is not configured, validate against secure local credentials store
-    if (!isSupabaseConfigured) {
-      try {
-        const credsStr = localStorage.getItem('godshop_credentials') || '{}';
-        const creds = JSON.parse(credsStr);
-        const normalizedEmail = effectiveEmail.toLowerCase();
-        
-        if (creds[normalizedEmail]) {
-          if (creds[normalizedEmail] !== password) {
-            toast.error('Senha incorreta! Por favor, verifique sua senha.');
-            setIsLoading(false);
-            return;
-          }
-        } else {
-          // First time logging in with this email offline, save password credentials
-          creds[normalizedEmail] = password;
-          localStorage.setItem('godshop_credentials', JSON.stringify(creds));
-        }
-      } catch (e) {}
-
-      await enterOfflineMode(effectiveEmail);
-      toast.success('Bem-vindo ao GODSHOP!');
-      db.pullFromCloud().catch(console.warn);
-      setIsLoading(false);
-      navigate('/');
-      return;
-    }
-
-    if (isRegistering) {
-      try {
-        const { error } = await supabase.auth.signUp({
-          email: effectiveEmail,
-          password,
-        });
+    try {
+      if (isRegistering) {
+        const { error } = await signUp(effectiveEmail, password);
         if (error) {
           toast.error(error.message || 'Erro ao realizar cadastro.');
           setIsLoading(false);
           return;
-        } else {
-          toast.success('Cadastro realizado com sucesso!');
-          const { error: loginError } = await login(effectiveEmail, password);
-          setIsLoading(false);
-          if (!loginError) {
-            db.pullFromCloud().catch(console.warn);
-            navigate('/');
-          } else {
-            toast.error('Erro ao efetuar login após cadastro.');
-          }
         }
-      } catch (err: any) {
-        toast.error(err?.message || 'Erro ao processar cadastro.');
-        setIsLoading(false);
-      }
-    } else {
-      try {
+        toast.success('Cadastro realizado com sucesso!');
+      } else {
         const { error } = await login(effectiveEmail, password);
         if (error) {
           toast.error(error.message || 'E-mail ou senha incorretos.');
           setIsLoading(false);
           return;
-        } else {
-          setIsLoading(false);
-          db.pullFromCloud().catch(console.warn);
-          navigate('/');
         }
-      } catch (err: any) {
-        toast.error('Erro ao realizar login. Verifique suas credenciais.');
-        setIsLoading(false);
+        toast.success('Bem-vindo ao GODSHOP!');
       }
+
+      db.pullFromCloud().catch(() => {});
+      setIsLoading(false);
+      navigate('/');
+    } catch (err: any) {
+      toast.error(err?.message || 'Erro ao autenticar. Tente novamente.');
+      setIsLoading(false);
     }
   };
 

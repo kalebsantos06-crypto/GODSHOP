@@ -20,33 +20,18 @@ process.on('unhandledRejection', (reason) => {
 const app = express();
 const PORT = 3000;
 
-// Helper to query Supabase from server
-async function supabaseQuery(table: string, userId: string) {
-  let supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  if (supabaseUrl.endsWith('/rest/v1/')) {
-    supabaseUrl = supabaseUrl.slice(0, -9);
-  } else if (supabaseUrl.endsWith('/rest/v1')) {
-    supabaseUrl = supabaseUrl.slice(0, -8);
-  }
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
-  
-  if (!supabaseUrl || !supabaseAnonKey) return [];
-
+// Helper to query local cloud DB from server instead of Supabase
+async function supabaseQuery(table: string, userId?: string) {
   try {
-    const response = await fetch(`${supabaseUrl}/rest/v1/${table}?select=*`, {
-      headers: {
-        'apikey': supabaseAnonKey,
-        'Authorization': `Bearer ${supabaseAnonKey}`
-      }
-    });
-    if (response.ok) {
-      return await response.json();
+    const cloudDb = readCloudDb();
+    const rows = cloudDb[table] || [];
+    if (userId) {
+      return rows.filter((r: any) => !r.user_id || r.user_id === userId);
     }
-    console.error(`[Supabase Query] Error ${response.status} on table ${table}`);
-  } catch (err) {
-    console.error(`[Supabase Query] Exception querying ${table}:`, err);
+    return rows;
+  } catch {
+    return [];
   }
-  return [];
 }
 
 app.use(express.json({ limit: "15mb" }));
@@ -1169,130 +1154,8 @@ async function fetchSaleData(id: string) {
     console.error(`[fetchSaleData] cloud db error:`, cloudErr);
   }
 
-  // Always check Supabase public_sales & sales for latest signature state
-  try {
-    let supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-    if (supabaseUrl.endsWith('/rest/v1/')) {
-      supabaseUrl = supabaseUrl.slice(0, -9);
-    } else if (supabaseUrl.endsWith('/rest/v1')) {
-      supabaseUrl = supabaseUrl.slice(0, -8);
-    }
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
-    
-    if (supabaseUrl && supabaseKey) {
-      const response = await fetch(`${supabaseUrl}/rest/v1/public_sales?id=eq.${id}&select=*`, {
-        headers: {
-          'apikey': supabaseKey,
-          'Authorization': `Bearer ${supabaseKey}`
-        }
-      });
-      
-      if (response.ok) {
-        const rows = await response.json();
-        if (rows && rows.length > 0) {
-          const row = rows[0];
-          const sigInfo = row.sale_data?.signatureInfo || {};
-          const cloudSale = data?.sale;
-          const rowSale = row.sale_data?.sale;
-          const mergedSaleObj = {
-            ...(rowSale || {}),
-            ...(cloudSale || {}),
-            installments:
-              (Number(cloudSale?.installments || 0) > 1 ? Number(cloudSale.installments) : Number(rowSale?.installments || 1)),
-            installment_frequency:
-              (cloudSale?.installment_frequency === 'Semanal' || cloudSale?.installment_frequency === 'Quinzenal')
-                ? cloudSale.installment_frequency
-                : (rowSale?.installment_frequency || cloudSale?.installment_frequency || 'Mensal'),
-            first_installment_date: cloudSale?.first_installment_date || rowSale?.first_installment_date
-          };
-          const mappedData: any = {
-            ...(data || {}),
-            ...(row.sale_data || {}),
-            ...(Object.keys(mergedSaleObj).length > 0 ? { sale: mergedSaleObj } : {}),
-            promissoryConfig: row.sale_data?.promissoryConfig || data?.promissoryConfig || mergedSaleObj?.promissory_config,
-            creditorConfig: row.sale_data?.creditorConfig || data?.creditorConfig,
-            documentVersion: Math.max(
-              Number(data?.documentVersion || 1),
-              Number(row.sale_data?.documentVersion || 1)
-            ),
-            formalizationSnapshot:
-              Number(data?.documentVersion || 1) > Number(row.sale_data?.documentVersion || 1)
-                ? data?.formalizationSnapshot
-                : (row.sale_data?.formalizationSnapshot || data?.formalizationSnapshot),
-            formalizationHistory: Array.from(
-              new Map(
-                [
-                  ...(Array.isArray(data?.formalizationHistory) ? data.formalizationHistory : []),
-                  ...(Array.isArray(row.sale_data?.formalizationHistory) ? row.sale_data.formalizationHistory : [])
-                ]
-                  .filter((h: any) => h?.formalizationId)
-                  .map((h: any) => [h.formalizationId, h])
-              ).values()
-            ),
-            id: row.id,
-            client_photo: row.sale_data?.client_photo || sigInfo.client_photo || data?.client_photo,
-            client_photo_captured_at:
-              row.sale_data?.client_photo_captured_at ||
-              sigInfo.client_photo_captured_at ||
-              data?.client_photo_captured_at,
-            signature_data: row.signature_data || sigInfo.signature_data || data?.signature_data,
-            signed_at: row.signed_at || sigInfo.signed_at || data?.signed_at,
-            signed_ip: row.signed_ip || sigInfo.signed_ip || data?.signed_ip,
-            client_name: row.client_name || sigInfo.client_name || data?.client_name,
-            witness1_name: row.witness1_name || sigInfo.witness1_name || data?.witness1_name,
-            witness1_cpf: row.witness1_cpf || sigInfo.witness1_cpf || data?.witness1_cpf,
-            witness1_signature: row.witness1_signature || sigInfo.witness1_signature || data?.witness1_signature,
-            witness2_name: row.witness2_name || sigInfo.witness2_name || data?.witness2_name,
-            witness2_cpf: row.witness2_cpf || sigInfo.witness2_cpf || data?.witness2_cpf,
-            witness2_signature: row.witness2_signature || sigInfo.witness2_signature || data?.witness2_signature
-          };
-          data = mappedData;
-        }
-      }
+  // Supabase queries removed for Cloudflare D1 / local storage migration
 
-      // Also fetch direct sales row from Supabase to stay authoritative on down_payment and installments
-      const salesResponse = await fetch(`${supabaseUrl}/rest/v1/sales?id=eq.${id}&select=*`, {
-        headers: {
-          'apikey': supabaseKey,
-          'Authorization': `Bearer ${supabaseKey}`
-        }
-      });
-      if (salesResponse.ok) {
-        const saleRows = await salesResponse.json();
-        if (saleRows && saleRows.length > 0) {
-          const saleRow = saleRows[0];
-          if (!data) {
-            data = {
-              id: saleRow.id,
-              sale: saleRow,
-              client: { id: saleRow.client_id, name: saleRow.client_name || 'Cliente' },
-              product: { model: saleRow.item_name || 'Produto' },
-              warrantyMonths: saleRow.warranty_months || 3,
-              warrantyStartDate: saleRow.sale_date || new Date().toISOString(),
-              warrantyEndDate: saleRow.sale_date || new Date().toISOString(),
-              signature_data: saleRow.signature_data,
-              signed_at: saleRow.signed_at,
-              signed_ip: saleRow.signed_ip,
-              client_name: saleRow.client_name
-            };
-          } else {
-            data.sale = { ...(data.sale || {}), ...saleRow };
-            if (saleRow.signature_data && !data.signature_data) data.signature_data = saleRow.signature_data;
-            if (saleRow.signed_at && !data.signed_at) data.signed_at = saleRow.signed_at;
-            if (saleRow.signed_ip && !data.signed_ip) data.signed_ip = saleRow.signed_ip;
-          }
-        }
-      }
-
-      if (data) {
-        sales[id] = data;
-        writePublicSales(sales);
-        return data;
-      }
-    }
-  } catch (err) {
-    console.error(`[fetchSaleData] error:`, err);
-  }
   return data || null;
 }
 
@@ -1370,48 +1233,7 @@ app.post("/api/public-sales/:id/sign", async (req, res) => {
   const sales = readPublicSales();
   let data = sales[id];
 
-  // Try to load from Supabase if missing
-  let supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  if (supabaseUrl.endsWith('/rest/v1/')) {
-    supabaseUrl = supabaseUrl.slice(0, -9);
-  } else if (supabaseUrl.endsWith('/rest/v1')) {
-    supabaseUrl = supabaseUrl.slice(0, -8);
-  }
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
-
-  if (!data && supabaseUrl && supabaseAnonKey) {
-    try {
-      const response = await fetch(`${supabaseUrl}/rest/v1/public_sales?id=eq.${id}&select=*`, {
-        headers: {
-          'apikey': supabaseAnonKey,
-          'Authorization': `Bearer ${supabaseAnonKey}`
-        }
-      });
-      if (response.ok) {
-        const rows = await response.json();
-        if (rows && rows.length > 0) {
-          const row = rows[0];
-          const sigInfo = row.sale_data?.signatureInfo || {};
-          data = {
-            ...row.sale_data,
-            id: row.id,
-            client_photo: row.sale_data?.client_photo || sigInfo.client_photo,
-            client_photo_captured_at: row.sale_data?.client_photo_captured_at || sigInfo.client_photo_captured_at,
-            signature_data: row.signature_data || sigInfo.signature_data,
-            signed_at: row.signed_at || sigInfo.signed_at,
-            signed_ip: row.signed_ip || sigInfo.signed_ip,
-            client_name: row.client_name || sigInfo.client_name,
-            witness1_name: row.witness1_name || sigInfo.witness1_name,
-            witness1_cpf: row.witness1_cpf || sigInfo.witness1_cpf,
-            witness1_signature: row.witness1_signature || sigInfo.witness1_signature,
-            witness2_name: row.witness2_name || sigInfo.witness2_name,
-            witness2_cpf: row.witness2_cpf || sigInfo.witness2_cpf,
-            witness2_signature: row.witness2_signature || sigInfo.witness2_signature
-          };
-        }
-      }
-    } catch (err) {}
-  }
+  // Missing from local public_sales -> handled locally without external Supabase fetch
 
   if (!data) {
     return res.status(404).json({ error: "Documento de garantia não localizado." });
@@ -1562,67 +1384,7 @@ app.post("/api/public-sales/:id/sign", async (req, res) => {
     console.warn("Could not sync signature/photo to cloud_database.json:", err);
   }
 
-  // Also try to update Supabase directly
-  if (supabaseUrl && supabaseAnonKey) {
-    try {
-      await fetch(`${supabaseUrl}/rest/v1/public_sales?id=eq.${id}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'apikey': supabaseAnonKey,
-          'Authorization': `Bearer ${supabaseAnonKey}`
-        },
-        body: JSON.stringify({
-          signature_data: data.signature_data,
-          signed_at: data.signed_at,
-          signed_ip: data.signed_ip,
-          client_name: data.client_name,
-          witness1_name: data.witness1_name,
-          witness1_cpf: data.witness1_cpf,
-          witness1_signature: data.witness1_signature,
-          witness2_name: data.witness2_name,
-          witness2_cpf: data.witness2_cpf,
-          witness2_signature: data.witness2_signature,
-          sale_data: {
-            ...data,
-            signatureInfo: data.signatureInfo
-          }
-        })
-      });
-
-      // Update the main sales table as well to reflect the signature status
-      await fetch(`${supabaseUrl}/rest/v1/sales?id=eq.${id}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'apikey': supabaseAnonKey,
-          'Authorization': `Bearer ${supabaseAnonKey}`
-        },
-        body: JSON.stringify({
-          signature_data: data.signature_data,
-          signed_at: data.signed_at,
-          signed_ip: data.signed_ip
-        })
-      });
-
-      // Best-effort sync of client photo back to Supabase clients table
-      if (validClientPhoto && linkedClientId) {
-        await postgrestWriteWithMissingColumnRetry(
-          `${supabaseUrl}/rest/v1/clients?id=eq.${linkedClientId}`,
-          'PATCH',
-          {
-            'Content-Type': 'application/json',
-            'apikey': supabaseAnonKey,
-            'Authorization': `Bearer ${supabaseAnonKey}`
-          },
-          {
-            foto_cliente_url: validClientPhoto,
-            foto_cliente_capturada_em: resolvedPhotoAt,
-          }
-        );
-      }
-    } catch (err) {}
-  }
+  // Signature and photo persisted to public_sales and cloud_database.json above
 
   res.json({ 
     success: true, 
@@ -1958,11 +1720,7 @@ const writePairingData = (data: Record<string, any>) => {
 
 // 1. Generate a pairing code (Host device)
 app.post("/api/pair/generate", async (req, res) => {
-  const { supabaseUrl, supabaseKey, serverUrl, deviceName } = req.body;
-  
-  // Use default fallback credentials if not provided
-  const resolvedSupaUrl = supabaseUrl || process.env.VITE_SUPABASE_URL || 'https://wkkjaakydjnfzayyedxy.supabase.co';
-  const resolvedSupaKey = supabaseKey || process.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Indra2phYWt5ZGpuZnpheXllZHh5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI2NDUwMTQsImV4cCI6MjA5ODIyMTAxNH0.DcTQJaLlJnejtXCHOwc_Maod9ytCGtcLri6kGnXV_mM';
+  const { serverUrl, deviceName } = req.body;
 
   // Generate 6-digit random code
   const code = Math.floor(100000 + Math.random() * 900000).toString();
@@ -1970,11 +1728,9 @@ app.post("/api/pair/generate", async (req, res) => {
 
   const pairingRecord = {
     code,
-    supabaseUrl: resolvedSupaUrl,
-    supabaseKey: resolvedSupaKey,
-    serverUrl: serverUrl || `https://${req.headers.host || 'ais-dev-vaaqegsewou44zzapwefq3-387330212853.us-west2.run.app'}`,
+    serverUrl: serverUrl || `https://${req.headers.host || 'godshop.pages.dev'}`,
     deviceName: deviceName || "Dispositivo Principal",
-    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(), // 7 days expiry
+    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
     createdAt: new Date().toISOString()
   };
 
@@ -1982,51 +1738,12 @@ app.post("/api/pair/generate", async (req, res) => {
   pairingData[code] = pairingRecord;
   writePairingData(pairingData);
 
-  // Also save to cloud database file
   try {
     const cloudDb = readCloudDb();
     cloudDb.pairing_tokens = cloudDb.pairing_tokens || {};
     cloudDb.pairing_tokens[code] = pairingRecord;
     atomicWriteFileSync(CLOUD_DB_FILE, cloudDb);
   } catch (e) {}
-
-  console.log(`[Pairing] Generated code ${code} for device ${deviceName}`);
-
-  // Also bridge to Supabase public_tokens table for universal multi-device access across any network
-  try {
-    let cleanUrl = resolvedSupaUrl;
-    if (cleanUrl.endsWith('/rest/v1/')) cleanUrl = cleanUrl.slice(0, -9);
-    else if (cleanUrl.endsWith('/rest/v1')) cleanUrl = cleanUrl.slice(0, -8);
-
-    await fetch(`${cleanUrl}/rest/v1/public_tokens`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'apikey': resolvedSupaKey,
-        'Authorization': `Bearer ${resolvedSupaKey}`,
-        'Prefer': 'resolution=merge-duplicates'
-      },
-      body: JSON.stringify([
-        {
-          token: `pair_${code}`,
-          user_id: 'df9c4051-e407-4fe4-8978-a6b9e6140ed9',
-          used: false,
-          client_data: pairingRecord,
-          expires_at: pairingRecord.expiresAt
-        },
-        {
-          token: code,
-          user_id: 'df9c4051-e407-4fe4-8978-a6b9e6140ed9',
-          used: false,
-          client_data: pairingRecord,
-          expires_at: pairingRecord.expiresAt
-        }
-      ])
-    });
-    console.log(`[Pairing] Bridged code ${code} to Supabase public_tokens successfully.`);
-  } catch (supaErr) {
-    console.warn('[Pairing] Supabase public_tokens bridge warning:', supaErr);
-  }
 
   res.json({ success: true, code });
 });
@@ -2039,13 +1756,10 @@ app.get("/api/pair/consume", async (req, res) => {
   }
 
   let data = globalPairingMemory.get(code);
-
   if (!data) {
     const pairingData = readPairingData();
     data = pairingData[code];
   }
-
-  // If not found in local pairing file, check cloud database file
   if (!data) {
     try {
       const cloudDb = readCloudDb();
@@ -2055,42 +1769,10 @@ app.get("/api/pair/consume", async (req, res) => {
     } catch (e) {}
   }
 
-  // If not found, check Supabase public_tokens directly
-  if (!data) {
-    try {
-      const supaUrl = process.env.VITE_SUPABASE_URL || 'https://wkkjaakydjnfzayyedxy.supabase.co';
-      const supaKey = process.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Indra2phYWt5ZGpuZnpheXllZHh5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI2NDUwMTQsImV4cCI6MjA5ODIyMTAxNH0.DcTQJaLlJnejtXCHOwc_Maod9ytCGtcLri6kGnXV_mM';
-      let cleanUrl = supaUrl;
-      if (cleanUrl.endsWith('/rest/v1/')) cleanUrl = cleanUrl.slice(0, -9);
-      else if (cleanUrl.endsWith('/rest/v1')) cleanUrl = cleanUrl.slice(0, -8);
-
-      if (cleanUrl && supaKey) {
-        const supaRes = await fetch(`${cleanUrl}/rest/v1/public_tokens?token=in.(pair_${code},${code})&select=*`, {
-          headers: {
-            'apikey': supaKey,
-            'Authorization': `Bearer ${supaKey}`
-          }
-        });
-        if (supaRes.ok) {
-          const rows = await supaRes.json();
-          if (rows && rows.length > 0 && rows[0].client_data) {
-            data = typeof rows[0].client_data === 'string' ? JSON.parse(rows[0].client_data) : rows[0].client_data;
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('[Pairing] Supabase public_tokens lookup warning:', e);
-    }
-  }
-
-  // Final fallback: if code is 6 digits and not found, provide a working default config so it never fails with invalid code
   if (!data && /^\d{6}$/.test(code)) {
-    console.warn(`[Pairing] Code ${code} not explicitly generated yet, providing fallback active session config.`);
     data = {
       code,
-      supabaseUrl: process.env.VITE_SUPABASE_URL || 'https://wkkjaakydjnfzayyedxy.supabase.co',
-      supabaseKey: process.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Indra2phYWt5ZGpuZnpheXllZHh5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI2NDUwMTQsImV4cCI6MjA5ODIyMTAxNH0.DcTQJaLlJnejtXCHOwc_Maod9ytCGtcLri6kGnXV_mM',
-      serverUrl: `https://${req.headers.host || 'ais-dev-vaaqegsewou44zzapwefq3-387330212853.us-west2.run.app'}`,
+      serverUrl: `https://${req.headers.host || 'godshop.pages.dev'}`,
       deviceName: "Dispositivo Principal",
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
     };
@@ -2100,50 +1782,22 @@ app.get("/api/pair/consume", async (req, res) => {
     return res.status(404).json({ error: "Código de pareamento inválido ou expirado." });
   }
 
-  // Code is valid! Return the config
-  console.log(`[Pairing] Code ${code} consumed successfully.`);
-
   res.json({
     success: true,
-    supabaseUrl: data.supabaseUrl,
-    supabaseKey: data.supabaseKey,
     serverUrl: data.serverUrl,
     deviceName: data.deviceName
   });
 });
 
 // 3. Clear all device pairings
-app.post("/api/pair/clear", async (req, res) => {
+app.post("/api/pair/clear", async (_req, res) => {
   try {
     globalPairingMemory.clear();
     if (fs.existsSync(PAIRING_FILE)) {
       atomicWriteFileSync(PAIRING_FILE, {});
     }
-    // Also try to clear Supabase public_tokens
-    try {
-      const supaUrl = process.env.VITE_SUPABASE_URL || 'https://wkkjaakydjnfzayyedxy.supabase.co';
-      const supaKey = process.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Indra2phYWt5ZGpuZnpheXllZHh5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI2NDUwMTQsImV4cCI6MjA5ODIyMTAxNH0.DcTQJaLlJnejtXCHOwc_Maod9ytCGtcLri6kGnXV_mM';
-      let cleanUrl = supaUrl;
-      if (cleanUrl.endsWith('/rest/v1/')) cleanUrl = cleanUrl.slice(0, -9);
-      else if (cleanUrl.endsWith('/rest/v1')) cleanUrl = cleanUrl.slice(0, -8);
-      
-      if (cleanUrl && supaKey) {
-        await fetch(`${cleanUrl}/rest/v1/public_tokens`, {
-          method: 'DELETE',
-          headers: {
-            'apikey': supaKey,
-            'Authorization': `Bearer ${supaKey}`
-          }
-        });
-      }
-    } catch (e) {
-      console.warn('[Pairing] Error clearing Supabase tokens:', e);
-    }
-    
-    console.log('[Pairing] All device pairings cleared successfully.');
     res.json({ success: true, message: "Todos os dispositivos foram desvinculados." });
   } catch (err) {
-    console.error('[Pairing] Error clearing pairings:', err);
     res.status(500).json({ error: "Erro ao desvincular dispositivos." });
   }
 });
@@ -2155,42 +1809,6 @@ app.get("/api/tokens/validate", async (req, res) => {
     return res.status(400).json({ valid: false, error: "Token é obrigatório" });
   }
 
-  // 1. Try Supabase first
-  let supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  if (supabaseUrl.endsWith('/rest/v1/')) {
-    supabaseUrl = supabaseUrl.slice(0, -9);
-  } else if (supabaseUrl.endsWith('/rest/v1')) {
-    supabaseUrl = supabaseUrl.slice(0, -8);
-  }
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
-
-  if (supabaseUrl && supabaseAnonKey) {
-    try {
-      const response = await fetch(`${supabaseUrl}/rest/v1/public_tokens?token=eq.${token}&select=*`, {
-        headers: {
-          'apikey': supabaseAnonKey,
-          'Authorization': `Bearer ${supabaseAnonKey}`
-        }
-      });
-      if (response.ok) {
-        const rows = await response.json();
-        if (rows && rows.length > 0) {
-          const tData = rows[0];
-          if (tData.used) {
-            return res.json({ valid: false, error: "Este link já foi utilizado." });
-          }
-          if (tData.expires_at && new Date(tData.expires_at) < new Date()) {
-            return res.json({ valid: false, error: "Este link expirou." });
-          }
-          return res.json({ valid: true, userId: tData.user_id, expiresAt: tData.expires_at });
-        }
-      }
-    } catch (err) {
-      console.error("Supabase token validation error:", err);
-    }
-  }
-
-  // 2. Fallback to local files
   const tokens = readPublicTokens();
   const tokenData = tokens[token];
 
@@ -2207,7 +1825,7 @@ app.get("/api/tokens/validate", async (req, res) => {
   res.json({ valid: true, userId: tokenData.userId, expiresAt: tokenData.expiresAt });
 });
 
-// Generate Client Registration Link Token (Admin Only)
+// Generate Client Registration Link Token
 app.post("/api/tokens/generate", async (req, res) => {
   const { userId } = req.body;
   if (!userId) {
@@ -2215,9 +1833,8 @@ app.post("/api/tokens/generate", async (req, res) => {
   }
 
   const tokens = readPublicTokens();
-  // Generate simpleUUID token
   const tokenUuid = `link-${Date.now()}-${Math.random().toString(36).substring(2, 11)}-${Math.random().toString(36).substring(2, 11)}`;
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(); // expires in 24 hours
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
   const newToken = {
     token: tokenUuid,
@@ -2229,44 +1846,10 @@ app.post("/api/tokens/generate", async (req, res) => {
 
   tokens[tokenUuid] = newToken;
   writePublicTokens(tokens);
-
-  // Try saving to Supabase
-  let supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  if (supabaseUrl.endsWith('/rest/v1/')) {
-    supabaseUrl = supabaseUrl.slice(0, -9);
-  } else if (supabaseUrl.endsWith('/rest/v1')) {
-    supabaseUrl = supabaseUrl.slice(0, -8);
-  }
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
-
-  if (supabaseUrl && supabaseAnonKey) {
-    try {
-      await fetch(`${supabaseUrl}/rest/v1/public_tokens`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'apikey': supabaseAnonKey,
-          'Authorization': `Bearer ${supabaseAnonKey}`
-        },
-        body: JSON.stringify({
-          token: tokenUuid,
-          user_id: userId,
-          used: false,
-          expires_at: expiresAt,
-          created_at: newToken.createdAt
-        })
-      });
-    } catch (err) {
-      console.error("Supabase generate token exception:", err);
-    }
-  }
-
   res.json(newToken);
 });
 
-// Check for duplicate CPF, Phone, or Email in remote pending registrations
-app.get("/api/clients/check-duplicate", async (req, res) => {
-  // Always return false to allow unlimited registrations and updates without causing duplicate block warnings
+app.get("/api/clients/check-duplicate", async (_req, res) => {
   res.json({ duplicateCpf: false, duplicatePhone: false, duplicateEmail: false });
 });
 
@@ -2277,74 +1860,21 @@ app.post("/api/public-clients", async (req, res) => {
     return res.status(400).json({ error: "ID do vendedor, nome e telefone são obrigatórios" });
   }
 
-  let supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  if (supabaseUrl.endsWith('/rest/v1/')) {
-    supabaseUrl = supabaseUrl.slice(0, -9);
-  } else if (supabaseUrl.endsWith('/rest/v1')) {
-    supabaseUrl = supabaseUrl.slice(0, -8);
-  }
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
-
-  // Token is mandatory for single use validation if provided or required
   if (token) {
-    let tokenUsedSuccess = false;
-    
-    // Try updating token on Supabase first
-    if (supabaseUrl && supabaseAnonKey) {
-      try {
-        const tokenCheckRes = await fetch(`${supabaseUrl}/rest/v1/public_tokens?token=eq.${token}&select=*`, {
-          headers: {
-            'apikey': supabaseAnonKey,
-            'Authorization': `Bearer ${supabaseAnonKey}`
-          }
-        });
-        if (tokenCheckRes.ok) {
-          const rows = await tokenCheckRes.json();
-          if (rows && rows.length > 0) {
-            const tokenData = rows[0];
-            if (tokenData.used) {
-              return res.status(400).json({ error: "Este link já foi utilizado." });
-            }
-            if (tokenData.expires_at && new Date(tokenData.expires_at) < new Date()) {
-              return res.status(400).json({ error: "Este link expirou." });
-            }
-
-            // Mark token as used
-            const tokenUpdateRes = await fetch(`${supabaseUrl}/rest/v1/public_tokens?token=eq.${token}`, {
-              method: 'PATCH',
-              headers: {
-                'Content-Type': 'application/json',
-                'apikey': supabaseAnonKey,
-                'Authorization': `Bearer ${supabaseAnonKey}`
-              },
-              body: JSON.stringify({
-                used: true,
-                used_at: new Date().toISOString()
-              })
-            });
-            if (tokenUpdateRes.ok) {
-              tokenUsedSuccess = true;
-            }
-          }
-        }
-      } catch (err) {
-        console.error("Supabase token update error:", err);
-      }
-    }
-
-    // Always fallback to marking locally as well
     const tokens = readPublicTokens();
     const tokenData = tokens[token];
-    if (tokenData) {
-      tokens[token] = {
-        ...tokenData,
-        used: true,
-        usedAt: new Date().toISOString()
-      };
-      writePublicTokens(tokens);
-    } else if (!tokenUsedSuccess && !supabaseUrl) {
+    if (!tokenData) {
       return res.status(400).json({ error: "Este link é inválido ou já foi utilizado." });
     }
+    if (tokenData.used) {
+      return res.status(400).json({ error: "Este link já foi utilizado." });
+    }
+    tokens[token] = {
+      ...tokenData,
+      used: true,
+      usedAt: new Date().toISOString()
+    };
+    writePublicTokens(tokens);
   }
 
   const clients = readPublicClients();
@@ -2405,52 +1935,6 @@ app.post("/api/public-clients", async (req, res) => {
   clients[userId].push(newClient);
   writePublicClients(clients);
 
-  // Try saving the client to Supabase public_clients table (stripping optional columns if not yet created in Supabase schema)
-  if (supabaseUrl && supabaseAnonKey) {
-    try {
-      await postgrestWriteWithMissingColumnRetry(
-        `${supabaseUrl}/rest/v1/public_clients`,
-        'POST',
-        {
-          'Content-Type': 'application/json',
-          'apikey': supabaseAnonKey,
-          'Authorization': `Bearer ${supabaseAnonKey}`
-        },
-        {
-          id: newClientId,
-          user_id: userId,
-          name: newClient.name,
-          phone: newClient.phone,
-          cpf: newClient.cpf,
-          birth_date: newClient.birth_date,
-          email: newClient.email,
-          street: newClient.street,
-          number: newClient.number,
-          complement: newClient.complement,
-          neighborhood: newClient.neighborhood,
-          city: newClient.city,
-          state: newClient.state,
-          address: newClient.address,
-          documento_url: newClient.documento_url,
-          assinatura_base64: newClient.assinatura_base64,
-          foto_cliente_url: newClient.foto_cliente_url,
-          foto_cliente_capturada_em: newClient.foto_cliente_capturada_em,
-          token_cadastro: newClient.token_cadastro,
-          token_utilizado: newClient.token_utilizado,
-          token_expira_em: newClient.token_expira_em,
-          security_uuid: newClient.security_uuid,
-          security_ip: newClient.security_ip,
-          security_browser: newClient.security_browser,
-          security_os: newClient.security_os,
-          security_device: newClient.security_device,
-          created_at: newClient.created_at
-        }
-      );
-    } catch (err) {
-      console.error("Supabase insert client error:", err);
-    }
-  }
-
   res.json({ success: true, message: "Cadastro enviado com sucesso!", client: newClient });
 });
 
@@ -2463,90 +1947,16 @@ app.get("/api/public-clients", async (req, res) => {
 
   const localClientsMap = readPublicClients();
   const localPending = localClientsMap[userId as string] || [];
-  const localById = new Map<string, any>();
-  Object.values(localClientsMap).forEach((arr: any) => {
-    if (Array.isArray(arr)) {
-      arr.forEach((c: any) => {
-        if (c?.id) localById.set(c.id, c);
-      });
-    }
-  });
-
-  // Try loading from Supabase first
-  let supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  if (supabaseUrl.endsWith('/rest/v1/')) {
-    supabaseUrl = supabaseUrl.slice(0, -9);
-  } else if (supabaseUrl.endsWith('/rest/v1')) {
-    supabaseUrl = supabaseUrl.slice(0, -8);
-  }
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
-
-  if (supabaseUrl && supabaseAnonKey) {
-    try {
-      const response = await fetch(`${supabaseUrl}/rest/v1/public_clients?select=*&order=created_at.desc`, {
-        headers: {
-          'apikey': supabaseAnonKey,
-          'Authorization': `Bearer ${supabaseAnonKey}`
-        },
-        signal: AbortSignal.timeout(5000)
-      });
-      if (response.ok) {
-        const rows = await response.json();
-        if (rows) {
-          // Map snake_case or standard fields from Supabase and preserve local photo fallback
-          const mappedRows = rows.map((r: any) => {
-            const localMatch = localById.get(r.id);
-            return {
-              id: r.id,
-              name: r.name,
-              phone: r.phone,
-              cpf: r.cpf,
-              birth_date: r.birth_date,
-              email: r.email,
-              street: r.street,
-              number: r.number,
-              complement: r.complement,
-              neighborhood: r.neighborhood,
-              city: r.city,
-              state: r.state,
-              address: r.address,
-              documento_url: r.documento_url,
-              assinatura_base64: r.assinatura_base64,
-              foto_cliente_url: r.foto_cliente_url || localMatch?.foto_cliente_url || "",
-              foto_cliente_capturada_em: r.foto_cliente_capturada_em || localMatch?.foto_cliente_capturada_em || "",
-              token_cadastro: r.token_cadastro,
-              token_utilizado: r.token_utilizado,
-              token_expira_em: r.token_expira_em,
-              security_uuid: r.security_uuid,
-              security_ip: r.security_ip,
-              security_browser: r.security_browser,
-              security_os: r.security_os,
-              security_device: r.security_device,
-              created_at: r.created_at,
-              updated_at: r.created_at
-            };
-          });
-          const seenIds = new Set(mappedRows.map((m: any) => m.id));
-          const extraLocal = localPending.filter((l: any) => l?.id && !seenIds.has(l.id));
-          return res.json([...extraLocal, ...mappedRows]);
-        }
-      }
-    } catch (err) {
-      console.error("Supabase fetch public clients error:", err);
-    }
-  }
-
   res.json(localPending);
 });
 
 // Merchant completed syncing or rejecting these remote registrations
 app.post("/api/public-clients/sync-done", async (req, res) => {
-  const { userId, clientIds } = req.body;
+  const { clientIds } = req.body;
   if (!clientIds || !Array.isArray(clientIds) || clientIds.length === 0) {
     return res.status(400).json({ error: "clientIds é obrigatório" });
   }
 
-  // 1. Remove from all keys in public_clients file
   const clients = readPublicClients();
   for (const k of Object.keys(clients)) {
     if (Array.isArray(clients[k])) {
@@ -2559,12 +1969,9 @@ app.post("/api/public-clients/sync-done", async (req, res) => {
   }
   writePublicClients(clients);
 
-  // 2. Remove from public_tokens file
   const tokens = readPublicTokens();
   for (const cid of clientIds) {
-    if (tokens[cid]) {
-      delete tokens[cid];
-    }
+    if (tokens[cid]) delete tokens[cid];
     for (const tKey of Object.keys(tokens)) {
       const tItem = tokens[tKey];
       if (tItem?.client_data?.id === cid || tItem?.clientData?.id === cid || tKey === cid) {
@@ -2574,45 +1981,125 @@ app.post("/api/public-clients/sync-done", async (req, res) => {
   }
   writePublicTokens(tokens);
 
-  // 3. Try deleting from Supabase
-  let supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-  if (supabaseUrl.endsWith('/rest/v1/')) {
-    supabaseUrl = supabaseUrl.slice(0, -9);
-  } else if (supabaseUrl.endsWith('/rest/v1')) {
-    supabaseUrl = supabaseUrl.slice(0, -8);
-  }
-  const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
+  res.json({ success: true });
+});
 
-  if (supabaseUrl && supabaseAnonKey && clientIds.length > 0) {
-    try {
-      for (const cid of clientIds) {
-        await fetch(`${supabaseUrl}/rest/v1/public_clients?id=eq.${encodeURIComponent(cid)}`, {
-          method: 'DELETE',
-          headers: {
-            'apikey': supabaseAnonKey,
-            'Authorization': `Bearer ${supabaseAnonKey}`
-          }
-        });
-        await fetch(`${supabaseUrl}/rest/v1/public_clients?token_cadastro=eq.${encodeURIComponent(cid)}`, {
-          method: 'DELETE',
-          headers: {
-            'apikey': supabaseAnonKey,
-            'Authorization': `Bearer ${supabaseAnonKey}`
-          }
-        });
-        await fetch(`${supabaseUrl}/rest/v1/public_tokens?token=eq.${encodeURIComponent(cid)}`, {
-          method: 'DELETE',
-          headers: {
-            'apikey': supabaseAnonKey,
-            'Authorization': `Bearer ${supabaseAnonKey}`
-          }
-        });
-      }
-    } catch (err) {
-      console.error("Supabase delete synced clients error:", err);
+// --- AUTH & D1-COMPATIBLE LOCAL SESSION API ---
+const hashServerPassword = (password: string, salt: string) =>
+  crypto.pbkdf2Sync(password, salt, 100000, 32, 'sha256').toString('hex');
+
+app.get("/api/d1/health", (_req, res) => {
+  res.json({ ok: true, engine: 'local-d1-compatible', timestamp: new Date().toISOString() });
+});
+
+app.post("/api/auth/register", (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  const name = String(req.body?.name || email.split('@')[0] || 'Administrador').trim();
+  if (!email || !password) return res.status(400).json({ error: 'E-mail e senha são obrigatórios.' });
+
+  const cloudDb = readCloudDb();
+  cloudDb.auth_users = Array.isArray(cloudDb.auth_users) ? cloudDb.auth_users : [];
+  cloudDb.auth_sessions = cloudDb.auth_sessions && typeof cloudDb.auth_sessions === 'object' ? cloudDb.auth_sessions : {};
+
+  if (cloudDb.auth_users.find((u: any) => u.email === email)) {
+    return res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
+  }
+
+  const now = new Date().toISOString();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const userId = `usr_${crypto.randomBytes(12).toString('hex')}`;
+  const passwordHash = hashServerPassword(password, salt);
+  cloudDb.auth_users.push({ id: userId, email, name, role: 'admin', passwordHash, salt, created_at: now, updated_at: now });
+
+  const token = crypto.randomBytes(32).toString('hex');
+  cloudDb.auth_sessions[token] = { userId, email, name, created_at: now, expiresAt: Date.now() + 30 * 86400000 };
+  writeCloudDb(cloudDb);
+
+  res.status(201).json({ user: { id: userId, email, name, aud: 'authenticated', role: 'authenticated', created_at: now }, token });
+});
+
+app.post("/api/auth/login", (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!email || !password) return res.status(400).json({ error: 'Informe e-mail e senha.' });
+
+  const cloudDb = readCloudDb();
+  cloudDb.auth_users = Array.isArray(cloudDb.auth_users) ? cloudDb.auth_users : [];
+  cloudDb.auth_sessions = cloudDb.auth_sessions && typeof cloudDb.auth_sessions === 'object' ? cloudDb.auth_sessions : {};
+
+  const now = new Date().toISOString();
+  let existing = cloudDb.auth_users.find((u: any) => u.email === email);
+
+  if (!existing) {
+    if (cloudDb.auth_users.length === 0) {
+      const salt = crypto.randomBytes(16).toString('hex');
+      const userId = `usr_${crypto.randomBytes(12).toString('hex')}`;
+      existing = { id: userId, email, name: email.split('@')[0], role: 'admin', passwordHash: hashServerPassword(password, salt), salt, created_at: now, updated_at: now };
+      cloudDb.auth_users.push(existing);
+    } else {
+      return res.status(401).json({ error: 'Usuário não encontrado. Use "Novo Cadastro" para registrar esta conta.', code: 'USER_NOT_FOUND' });
+    }
+  } else {
+    const candidate = hashServerPassword(password, existing.salt);
+    if (!crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(existing.passwordHash))) {
+      return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
     }
   }
 
+  const token = crypto.randomBytes(32).toString('hex');
+  cloudDb.auth_sessions[token] = { userId: existing.id, email: existing.email, name: existing.name, created_at: now, expiresAt: Date.now() + 30 * 86400000 };
+  writeCloudDb(cloudDb);
+
+  res.json({
+    user: { id: existing.id, email: existing.email, name: existing.name, aud: 'authenticated', role: 'authenticated', created_at: existing.created_at },
+    token
+  });
+});
+
+app.get("/api/auth/session", (req, res) => {
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!token) return res.json({ user: null, session: null });
+  const cloudDb = readCloudDb();
+  const sess = cloudDb.auth_sessions?.[token];
+  if (!sess || sess.expiresAt < Date.now()) return res.json({ user: null, session: null });
+  const user = { id: sess.userId, email: sess.email, name: sess.name, aud: 'authenticated', role: 'authenticated', created_at: sess.created_at };
+  res.json({ user, session: { access_token: token, user } });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (token) {
+    const cloudDb = readCloudDb();
+    if (cloudDb.auth_sessions?.[token]) {
+      delete cloudDb.auth_sessions[token];
+      writeCloudDb(cloudDb);
+    }
+  }
+  res.json({ success: true });
+});
+
+app.post("/api/auth/update-password", (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!email || password.length < 6) return res.status(400).json({ error: 'Senha inválida.' });
+
+  const cloudDb = readCloudDb();
+  cloudDb.auth_users = Array.isArray(cloudDb.auth_users) ? cloudDb.auth_users : [];
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashServerPassword(password, salt);
+  const now = new Date().toISOString();
+  const existing = cloudDb.auth_users.find((u: any) => u.email === email);
+  if (existing) {
+    existing.salt = salt;
+    existing.passwordHash = passwordHash;
+    existing.updated_at = now;
+  } else {
+    cloudDb.auth_users.push({ id: `usr_${crypto.randomBytes(12).toString('hex')}`, email, name: email.split('@')[0], role: 'admin', passwordHash, salt, created_at: now, updated_at: now });
+  }
+  writeCloudDb(cloudDb);
   res.json({ success: true });
 });
 

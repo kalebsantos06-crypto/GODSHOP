@@ -1,14 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
-import { config } from '../../config';
+import { supabase } from '../../lib/supabase';
 
-/**
- * Shared Supabase Client instance for GODSHOP
- */
-export const supabase = createClient(config.supabaseUrl, config.supabaseAnonKey, {
-  auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-  },
-});
-
+export { supabase };
 export default supabase;

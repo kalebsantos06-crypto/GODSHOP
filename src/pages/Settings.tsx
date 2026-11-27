@@ -118,11 +118,9 @@ export default function Settings() {
 
     setIsChangingPassword(true);
     try {
-      if (isSupabaseConfigured()) {
-        const { error } = await supabase.auth.updateUser({ password: newPassword });
-        if (error) {
-          throw new Error(error.message);
-        }
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) {
+        throw new Error(error.message);
       }
 
       try {

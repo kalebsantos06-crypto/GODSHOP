@@ -2,7 +2,7 @@ import { getBaseUrl } from '../utils/url';
 
 /**
  * GODSHOP Core Configuration & Metadata
- * Centralizes environment settings, Capacitor mobile configuration, and database endpoints.
+ * Centralizes environment settings, Capacitor mobile configuration, and Cloudflare D1 endpoints.
  */
 export const APP_CONFIG = {
   name: 'Godshop',
@@ -15,14 +15,8 @@ export const APP_CONFIG = {
 } as const;
 
 export const config = {
-  supabaseUrl:
-    (typeof localStorage !== 'undefined' && localStorage.getItem('custom_supabase_url')) ||
-    import.meta.env.VITE_SUPABASE_URL ||
-    'https://placeholder-project.supabase.co',
-  supabaseAnonKey:
-    (typeof localStorage !== 'undefined' && localStorage.getItem('custom_supabase_key')) ||
-    import.meta.env.VITE_SUPABASE_ANON_KEY ||
-    'placeholder-anon-key',
+  supabaseUrl: '',
+  supabaseAnonKey: '',
   appUrl: typeof window !== 'undefined' ? window.location.origin : 'https://godshop.pages.dev',
 };
 

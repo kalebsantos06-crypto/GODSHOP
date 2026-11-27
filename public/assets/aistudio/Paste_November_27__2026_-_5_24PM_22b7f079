@@ -1,0 +1,463 @@
+Initialized empty Git repository in C:/Users/1234/Downloads/godshop pro v15/.git/
+warning: in the working copy of '.aistudio/artifacts/brain/1c06f629-f827-42fb-a83e-45107612846a/implementation_plan.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of '.aistudio/artifacts/brain/1c06f629-f827-42fb-a83e-45107612846a/implementation_plan.md.metadata.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of '.env.example', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of '.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of '.node-version', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of '.nvmrc', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'LIBERAR_REALTIME_SUPABASE.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'MASTER_SUPABASE_COMPLETO.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/build.gradle', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/capacitor.build.gradle', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/proguard-rules.pro', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/AndroidManifest.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/java/com/godshop/app/MainActivity.java', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/drawable/ic_launcher_background.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/layout/activity_main.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/values/colors.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/values/strings.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/values/styles.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/main/res/xml/file_paths.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/app/src/test/java/com/getcapacitor/myapp/ExampleUnitTest.java', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/build.gradle', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/capacitor.settings.gradle', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/gradle.properties', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/gradle/wrapper/gradle-wrapper.properties', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/gradlew', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/settings.gradle', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'android/variables.gradle', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/applet/src/components/DeviceLinkModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'app/applet/tsconfig.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backup_icon_original_20261125_115045/mipmap-anydpi-v26/ic_launcher.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backup_icon_original_20261125_115045/mipmap-anydpi-v26/ic_launcher_round.xml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backup_icons_godshop_/ic_launcher_background.xml.bak', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'capacitor.config.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'dist-electron/main.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'dist-electron/preload.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'electron/main.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'electron/preload.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'fiscal_migration.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'index.html', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'instalar_logo_godshop.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'metadata.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'public/_headers', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'public/_redirects', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'public/assets/README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'public/logos/README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'public/manifest.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'public/robots.txt', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'server.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/App.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/api/base44Client.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/ClientPhotoCapture.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/ConsoleTable.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/DeviceLinkModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/DeviceLinkSection.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/DollarQuoteBannerModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/ErrorBoundary.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/Layout.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/LoadingScreen.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/LocalBackupManager.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/ProductPhotosGalleryModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/PromissoryNoteDocument.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/ProtectedRoute.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/QuitacaoModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/SignatureDisplay.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/StorageExplorer.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/SyncDiagnosticModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/WhatsAppStatusModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/settings/NotificationSettingsModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/settings/SystemTab.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/settings/TemplatesTab.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/shared/StatCard.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/ui/ConfirmationModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/components/ui/card.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/config.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/config/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/contexts/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/hooks/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/hooks/useCapacitor.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/hooks/useDebounce.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/hooks/useOnlineStatus.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/index.css', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/integrations/capacitor/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/integrations/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/integrations/platform/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/integrations/supabase/client.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/layouts/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/dateUtils.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/formatCurrency.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/haptics.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/html2canvasUtils.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/promissoryNote.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/promissoryPdf.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/pushNotifications.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/safeFetch.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/supabase.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/utils.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/lib/whatsappUtils.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/main.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/ClientRemoteRegister.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/ClientSignature.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Clients.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/ConsolesStock.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Dashboard.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/GiftsAndAccessories.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/GuaranteeNote.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Invoices.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Login.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Notes.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/PriceTable.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Products.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/ProfitManagement.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Sales.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Settings.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Suppliers.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/Users.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/FiscalConfig.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/FiscalDashboard.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/FiscalHub.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/InvoiceList.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/IssueInvoice.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/IssuedInvoices.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/NewPurchase.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/ProductStock.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/ProductsWithoutInvoice.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/ReceivedInvoices.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/pages/fiscal/StockEntry.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/routes/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/backgroundService.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/backupService.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/backupValidator.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/clientLinkService.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/db.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/fixDuplicates.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/localBackupStorage.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/notificationPreferences.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/notificationService.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/realtime.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/settingsService.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/services/syncQueue.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/styles/index.css', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/types/AuthContext.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/types/fiscal.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/types/index.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/utils/imageStorageUtils.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/utils/permissionUtils.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/utils/sound.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/utils/url.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/vite-env.d.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_all_updates.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_atomic_financial_merge.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_complementar_automacoes_realtime.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_diagnostico_e_validacao.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_fix_updated_at.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_migration.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_security_hardening.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_setup.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'supabase_triggers_storage_automations.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test-data-integrity.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test-promissory-note.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test-rpc-concurrency.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test-storage.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'test-storage2.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tsconfig.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'vercel.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'vite.config.ts', LF will be replaced by CRLF the next time Git touches it
+[master (root-commit) d8dd067] atualizacao godshop
+ 274 files changed, 70587 insertions(+)
+ create mode 100644 .aistudio/artifacts/brain/185756f4-9615-4357-805a-97ca95bf3570/.system_generated/logs/media/step_548_media_0.jpg
+ create mode 100644 .aistudio/artifacts/brain/185756f4-9615-4357-805a-97ca95bf3570/.tempmediaStorage/media_1795532142580_9f519e85.jpg
+ create mode 100644 .aistudio/artifacts/brain/1c06f629-f827-42fb-a83e-45107612846a/.tempmediaStorage/media_1795359446500_654a5c19.jpg
+ create mode 100644 .aistudio/artifacts/brain/1c06f629-f827-42fb-a83e-45107612846a/.tempmediaStorage/media_1795423047308_f618e49c.png
+ create mode 100644 .aistudio/artifacts/brain/1c06f629-f827-42fb-a83e-45107612846a/implementation_plan.md
+ create mode 100644 .aistudio/artifacts/brain/1c06f629-f827-42fb-a83e-45107612846a/implementation_plan.md.metadata.json
+ create mode 100644 .env.example
+ create mode 100644 .gitignore
+ create mode 100644 .node-version
+ create mode 100644 .nvmrc
+ create mode 100644 LIBERAR_REALTIME_SUPABASE.sql
+ create mode 100644 MASTER_SUPABASE_COMPLETO.sql
+ create mode 100644 README.md
+ create mode 100644 android/.gitignore
+ create mode 100644 android/app/.gitignore
+ create mode 100644 android/app/build.gradle
+ create mode 100644 android/app/capacitor.build.gradle
+ create mode 100644 android/app/proguard-rules.pro
+ create mode 100644 android/app/src/androidTest/java/com/getcapacitor/myapp/ExampleInstrumentedTest.java
+ create mode 100644 android/app/src/main/AndroidManifest.xml
+ create mode 100644 android/app/src/main/java/com/godshop/app/MainActivity.java
+ create mode 100644 android/app/src/main/res/drawable-land-hdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-land-mdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-land-xhdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-land-xxhdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-land-xxxhdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-port-hdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-port-mdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-port-xhdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-port-xxhdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-port-xxxhdpi/splash.png
+ create mode 100644 android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
+ create mode 100644 android/app/src/main/res/drawable/ic_launcher_background.xml
+ create mode 100644 android/app/src/main/res/drawable/splash.png
+ create mode 100644 android/app/src/main/res/layout/activity_main.xml
+ create mode 100644 android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+ create mode 100644 android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+ create mode 100644 android/app/src/main/res/mipmap-hdpi/ic_launcher.png
+ create mode 100644 android/app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png
+ create mode 100644 android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png
+ create mode 100644 android/app/src/main/res/mipmap-mdpi/ic_launcher.png
+ create mode 100644 android/app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png
+ create mode 100644 android/app/src/main/res/mipmap-mdpi/ic_launcher_round.png
+ create mode 100644 android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+ create mode 100644 android/app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png
+ create mode 100644 android/app/src/main/res/mipmap-xhdpi/ic_launcher_round.png
+ create mode 100644 android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+ create mode 100644 android/app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png
+ create mode 100644 android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png
+ create mode 100644 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+ create mode 100644 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+ create mode 100644 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+ create mode 100644 android/app/src/main/res/values/colors.xml
+ create mode 100644 android/app/src/main/res/values/strings.xml
+ create mode 100644 android/app/src/main/res/values/styles.xml
+ create mode 100644 android/app/src/main/res/xml/file_paths.xml
+ create mode 100644 android/app/src/test/java/com/getcapacitor/myapp/ExampleUnitTest.java
+ create mode 100644 android/build.gradle
+ create mode 100644 android/capacitor.settings.gradle
+ create mode 100644 android/gradle.properties
+ create mode 100644 android/gradle/wrapper/gradle-wrapper.jar
+ create mode 100644 android/gradle/wrapper/gradle-wrapper.properties
+ create mode 100644 android/gradlew
+ create mode 100644 android/gradlew.bat
+ create mode 100644 android/settings.gradle
+ create mode 100644 android/variables.gradle
+ create mode 100644 api/index.ts
+ create mode 100644 app/applet/src/components/DeviceLinkModal.tsx
+ create mode 100644 app/applet/tsconfig.json
+ create mode 100644 assets/logo/godshop-icon.ico
+ create mode 100644 assets/logo/godshop-icon.png
+ create mode 100644 assets/logo/godshop-logo-oficial.jpeg
+ create mode 100644 assets/logo/godshop-logo-transparent.png
+ create mode 100644 assets/logo/godshop-logo.png
+ create mode 100644 assets/logo/godshop-splash.png
+ create mode 100644 assets/logo_ofc_3012a9e2.jpeg
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-anydpi-v26/ic_launcher.xml
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-anydpi-v26/ic_launcher_round.xml
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-hdpi/ic_launcher.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-hdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-hdpi/ic_launcher_round.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-mdpi/ic_launcher.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-mdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-mdpi/ic_launcher_round.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xhdpi/ic_launcher.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xhdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xhdpi/ic_launcher_round.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xxhdpi/ic_launcher.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xxhdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xxhdpi/ic_launcher_round.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xxxhdpi/ic_launcher.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xxxhdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icon_original_20261125_115045/mipmap-xxxhdpi/ic_launcher_round.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-hdpi/ic_launcher.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-hdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-hdpi/ic_launcher_round.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-mdpi/ic_launcher.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-mdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-mdpi/ic_launcher_round.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xhdpi/ic_launcher.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xhdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xhdpi/ic_launcher_round.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xxhdpi/ic_launcher.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xxhdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xxhdpi/ic_launcher_round.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xxxhdpi/ic_launcher.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xxxhdpi/ic_launcher_foreground.png
+ create mode 100644 backup_icons_godshop_/20261125_115334/mipmap-xxxhdpi/ic_launcher_round.png
+ create mode 100644 backup_icons_godshop_/ic_launcher_background.xml.bak
+ create mode 100644 capacitor.config.ts
+ create mode 100644 dist-electron/main.js
+ create mode 100644 dist-electron/preload.js
+ create mode 100644 electron/main.ts
+ create mode 100644 electron/preload.ts
+ create mode 100644 fiscal_migration.sql
+ create mode 100644 index.html
+ create mode 100644 instalar_logo_godshop.py
+ create mode 100644 metadata.json
+ create mode 100644 package-lock.json
+ create mode 100644 package.json
+ create mode 100644 public/_headers
+ create mode 100644 public/_redirects
+ create mode 100644 public/apple-touch-icon.png
+ create mode 100644 public/assets/README.md
+ create mode 100644 public/assets/aistudio/IMG-20261120-WA0000_e49ebf60.jpg
+ create mode 100644 public/assets/aistudio/Screenshot_20261120-130745_9eef1f6c.jpg
+ create mode 100644 public/assets/aistudio/Screenshot_20261120-140331_19e8471e.jpg
+ create mode 100644 public/assets/aistudio/Screenshot_20261120-141029_ae645808.jpg
+ create mode 100644 public/assets/aistudio/Screenshot_20261121-070456_772cbf36.jpg
+ create mode 100644 public/assets/aistudio/Screenshot_20261121-071131_4ce57a42.jpg
+ create mode 100644 public/assets/aistudio/Screenshot_20261123-114107_e261eec7.jpg
+ create mode 100644 public/assets/aistudio/Screenshot_20261124-114449_111a744c.jpg
+ create mode 100644 public/assets/aistudio/logo_ofc_3012a9e2.jpeg
+ create mode 100644 public/assets/apple-touch-icon.png
+ create mode 100644 public/assets/background.jpg
+ create mode 100644 public/assets/favicon.ico
+ create mode 100644 public/assets/logo.png
+ create mode 100644 public/assets/pwa-192.png
+ create mode 100644 public/assets/pwa-512.png
+ create mode 100644 public/background.jpg
+ create mode 100644 public/favicon.ico
+ create mode 100644 public/logo.png
+ create mode 100644 public/logos/README.md
+ create mode 100644 public/manifest.json
+ create mode 100644 public/pwa-192.png
+ create mode 100644 public/pwa-512.png
+ create mode 100644 public/robots.txt
+ create mode 100644 server.ts
+ create mode 100644 src/App.tsx
+ create mode 100644 src/api/base44Client.ts
+ create mode 100644 src/assets/apple-touch-icon.png
+ create mode 100644 src/assets/background.jpg
+ create mode 100644 src/assets/logo.png
+ create mode 100644 src/assets/logo/godshop-icon.png
+ create mode 100644 src/assets/logo/godshop-logo-transparent.png
+ create mode 100644 src/assets/logo/godshop-logo.png
+ create mode 100644 src/assets/logo/godshop-splash.png
+ create mode 100644 src/assets/pwa-192.png
+ create mode 100644 src/assets/pwa-512.png
+ create mode 100644 src/components/ClientPhotoCapture.tsx
+ create mode 100644 src/components/ConsoleTable.tsx
+ create mode 100644 src/components/DeviceLinkModal.tsx
+ create mode 100644 src/components/DeviceLinkSection.tsx
+ create mode 100644 src/components/DollarQuoteBannerModal.tsx
+ create mode 100644 src/components/ErrorBoundary.tsx
+ create mode 100644 src/components/Layout.tsx
+ create mode 100644 src/components/LoadingScreen.tsx
+ create mode 100644 src/components/LocalBackupManager.tsx
+ create mode 100644 src/components/ProductPhotosGalleryModal.tsx
+ create mode 100644 src/components/PromissoryNoteDocument.tsx
+ create mode 100644 src/components/ProtectedRoute.tsx
+ create mode 100644 src/components/QuitacaoModal.tsx
+ create mode 100644 src/components/SignatureDisplay.tsx
+ create mode 100644 src/components/StorageExplorer.tsx
+ create mode 100644 src/components/SyncDiagnosticModal.tsx
+ create mode 100644 src/components/WhatsAppStatusModal.tsx
+ create mode 100644 src/components/settings/NotificationSettingsModal.tsx
+ create mode 100644 src/components/settings/SystemTab.tsx
+ create mode 100644 src/components/settings/TemplatesTab.tsx
+ create mode 100644 src/components/shared/StatCard.tsx
+ create mode 100644 src/components/ui/ConfirmationModal.tsx
+ create mode 100644 src/components/ui/card.tsx
+ create mode 100644 src/config.ts
+ create mode 100644 src/config/index.ts
+ create mode 100644 src/contexts/index.ts
+ create mode 100644 src/hooks/index.ts
+ create mode 100644 src/hooks/useCapacitor.ts
+ create mode 100644 src/hooks/useDebounce.ts
+ create mode 100644 src/hooks/useOnlineStatus.ts
+ create mode 100644 src/index.css
+ create mode 100644 src/integrations/capacitor/index.ts
+ create mode 100644 src/integrations/index.ts
+ create mode 100644 src/integrations/platform/index.ts
+ create mode 100644 src/integrations/supabase/client.ts
+ create mode 100644 src/layouts/index.ts
+ create mode 100644 src/lib/dateUtils.ts
+ create mode 100644 src/lib/formatCurrency.ts
+ create mode 100644 src/lib/haptics.ts
+ create mode 100644 src/lib/html2canvasUtils.ts
+ create mode 100644 src/lib/promissoryNote.ts
+ create mode 100644 src/lib/promissoryPdf.ts
+ create mode 100644 src/lib/pushNotifications.ts
+ create mode 100644 src/lib/safeFetch.ts
+ create mode 100644 src/lib/supabase.ts
+ create mode 100644 src/lib/utils.ts
+ create mode 100644 src/lib/whatsappUtils.ts
+ create mode 100644 src/main.tsx
+ create mode 100644 src/pages/ClientRemoteRegister.tsx
+ create mode 100644 src/pages/ClientSignature.tsx
+ create mode 100644 src/pages/Clients.tsx
+ create mode 100644 src/pages/ConsolesStock.tsx
+ create mode 100644 src/pages/Dashboard.tsx
+ create mode 100644 src/pages/GiftsAndAccessories.tsx
+ create mode 100644 src/pages/GuaranteeNote.tsx
+ create mode 100644 src/pages/Invoices.tsx
+ create mode 100644 src/pages/Login.tsx
+ create mode 100644 src/pages/Notes.tsx
+ create mode 100644 src/pages/PriceTable.tsx
+ create mode 100644 src/pages/Products.tsx
+ create mode 100644 src/pages/ProfitManagement.tsx
+ create mode 100644 src/pages/Sales.tsx
+ create mode 100644 src/pages/Settings.tsx
+ create mode 100644 src/pages/Suppliers.tsx
+ create mode 100644 src/pages/Users.tsx
+ create mode 100644 src/pages/fiscal/FiscalConfig.tsx
+ create mode 100644 src/pages/fiscal/FiscalDashboard.tsx
+ create mode 100644 src/pages/fiscal/FiscalHub.tsx
+ create mode 100644 src/pages/fiscal/InvoiceList.tsx
+ create mode 100644 src/pages/fiscal/IssueInvoice.tsx
+ create mode 100644 src/pages/fiscal/IssuedInvoices.tsx
+ create mode 100644 src/pages/fiscal/NewPurchase.tsx
+ create mode 100644 src/pages/fiscal/ProductStock.tsx
+ create mode 100644 src/pages/fiscal/ProductsWithoutInvoice.tsx
+ create mode 100644 src/pages/fiscal/ReceivedInvoices.tsx
+ create mode 100644 src/pages/fiscal/StockEntry.tsx
+ create mode 100644 src/routes/index.ts
+ create mode 100644 src/services/backgroundService.ts
+ create mode 100644 src/services/backupService.ts
+ create mode 100644 src/services/backupValidator.ts
+ create mode 100644 src/services/clientLinkService.ts
+ create mode 100644 src/services/db.ts
+ create mode 100644 src/services/fixDuplicates.ts
+ create mode 100644 src/services/localBackupStorage.ts
+ create mode 100644 src/services/notificationPreferences.ts
+ create mode 100644 src/services/notificationService.ts
+ create mode 100644 src/services/realtime.ts
+ create mode 100644 src/services/settingsService.ts
+ create mode 100644 src/services/syncQueue.ts
+ create mode 100644 src/styles/index.css
+ create mode 100644 src/types/AuthContext.tsx
+ create mode 100644 src/types/fiscal.ts
+ create mode 100644 src/types/index.ts
+ create mode 100644 src/utils/imageStorageUtils.ts
+ create mode 100644 src/utils/permissionUtils.ts
+ create mode 100644 src/utils/sound.ts
+ create mode 100644 src/utils/url.ts
+ create mode 100644 src/vite-env.d.ts
+ create mode 100644 supabase_all_updates.sql
+ create mode 100644 supabase_atomic_financial_merge.sql
+ create mode 100644 supabase_complementar_automacoes_realtime.sql
+ create mode 100644 supabase_diagnostico_e_validacao.sql
+ create mode 100644 supabase_fix_updated_at.sql
+ create mode 100644 supabase_migration.sql
+ create mode 100644 supabase_security_hardening.sql
+ create mode 100644 supabase_setup.sql
+ create mode 100644 supabase_triggers_storage_automations.sql
+ create mode 100644 test-data-integrity.ts
+ create mode 100644 test-promissory-note.ts
+ create mode 100644 test-rpc-concurrency.ts
+ create mode 100644 test-storage.ts
+ create mode 100644 test-storage2.ts
+ create mode 100644 tsconfig.json
+ create mode 100644 vercel.json
+ create mode 100644 vite.config.ts
+Enumerating objects: 332, done.
+Counting objects: 100% (332/332), done.
+Delta compression using up to 16 threads
+Compressing objects: 100% (283/283), done.
+Writing objects: 100% (332/332), 14.76 MiB | 4.98 MiB/s, done.
+Total 332 (delta 9), reused 0 (delta 0), pack-reused 0 (from 0)
+remote: Resolving deltas: 100% (9/9), done.
+To https://github.com/kalebsantos06-crypto/GODSHOP.git
+ + 31f025e...d8dd067 main -> main (forced update)
+branch 'main' set up to track 'origin/main'.
+PS C:\Users\1234\Downloads\godshop pro v15>
