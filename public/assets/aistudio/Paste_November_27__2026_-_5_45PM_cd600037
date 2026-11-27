@@ -1,0 +1,254 @@
+2026-11-27T20:44:56.550563Z	Cloning repository...
+2026-11-27T20:44:57.641506Z	From https://github.com/kalebsantos06-crypto/GODSHOP
+2026-11-27T20:44:57.641934Z	 * branch            6aca1f36f10a069724e57f1c1b2bff715b0b3877 -> FETCH_HEAD
+2026-11-27T20:44:57.64205Z	
+2026-11-27T20:44:57.780859Z	HEAD is now at 6aca1f3 refactor: migrate backend from Supabase to local cloud
+2026-11-27T20:44:57.781211Z	
+2026-11-27T20:44:57.822359Z	
+2026-11-27T20:44:57.822861Z	Using v2 root directory strategy
+2026-11-27T20:44:57.83539Z	Success: Finished cloning repository files
+2026-11-27T20:45:00.04963Z	Checking for configuration in a Wrangler configuration file (BETA)
+2026-11-27T20:45:00.050076Z	
+2026-11-27T20:45:00.050371Z	Found wrangler.toml file. Reading build configuration...
+2026-11-27T20:45:00.056047Z	pages_build_output_dir: dist
+2026-11-27T20:45:00.056212Z	Build environment variables: (none found)
+2026-11-27T20:45:00.177755Z	Successfully read the Wrangler configuration file.
+2026-11-27T20:45:00.385214Z	Detected the following tools from environment: nodejs@20.20.0, npm@10.9.9
+2026-11-27T20:45:00.385648Z	Installing nodejs 20.20.0
+2026-11-27T20:45:01.00429Z	Trying to update node-build... ok
+2026-11-27T20:45:01.060316Z	To follow progress, use 'tail -f /tmp/node-build.20261127204501.804.log' or pass --verbose
+2026-11-27T20:45:01.097542Z	Downloading node-v20.20.0-linux-x64.tar.gz...
+2026-11-27T20:45:01.152711Z	-> https://nodejs.org/dist/v20.20.0/node-v20.20.0-linux-x64.tar.gz
+2026-11-27T20:45:03.320836Z	
+2026-11-27T20:45:03.321126Z	WARNING: node-v20.20.0-linux-x64 is past its end of life and is now unsupported.
+2026-11-27T20:45:03.321228Z	It no longer receives bug fixes or security updates.
+2026-11-27T20:45:03.321327Z	
+2026-11-27T20:45:03.321393Z	Installing node-v20.20.0-linux-x64...
+2026-11-27T20:45:03.725596Z	Installed node-v20.20.0-linux-x64 to /opt/buildhome/.asdf/installs/nodejs/20.20.0
+2026-11-27T20:45:03.726505Z	
+2026-11-27T20:45:04.286124Z	Installing project dependencies: npm clean-install --progress=false
+2026-11-27T20:45:04.962192Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.962519Z	npm warn EBADENGINE   package: '@capacitor/cli@8.6.2',
+2026-11-27T20:45:04.962633Z	npm warn EBADENGINE   required: { node: '>=22.0.0' },
+2026-11-27T20:45:04.962736Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.962823Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.962965Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.963034Z	npm warn EBADENGINE   package: '@electron-internal/extract-zip@1.0.9',
+2026-11-27T20:45:04.963102Z	npm warn EBADENGINE   required: { node: '>=22.12.0' },
+2026-11-27T20:45:04.963153Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.963185Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.963678Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.96376Z	npm warn EBADENGINE   package: '@electron/get@5.1.0',
+2026-11-27T20:45:04.963805Z	npm warn EBADENGINE   required: { node: '>=22.12.0' },
+2026-11-27T20:45:04.963841Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.963871Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.964231Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.964302Z	npm warn EBADENGINE   package: '@electron/rebuild@4.2.1',
+2026-11-27T20:45:04.964338Z	npm warn EBADENGINE   required: { node: '>=22.12.0' },
+2026-11-27T20:45:04.964383Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.964417Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.964977Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.965064Z	npm warn EBADENGINE   package: '@supabase/auth-js@2.119.2',
+2026-11-27T20:45:04.965116Z	npm warn EBADENGINE   required: { node: '>=22.0.0' },
+2026-11-27T20:45:04.965154Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.965186Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.96522Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.965253Z	npm warn EBADENGINE   package: '@supabase/functions-js@2.119.2',
+2026-11-27T20:45:04.965285Z	npm warn EBADENGINE   required: { node: '>=22.0.0' },
+2026-11-27T20:45:04.965316Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.965352Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.96539Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.965425Z	npm warn EBADENGINE   package: '@supabase/postgrest-js@2.119.2',
+2026-11-27T20:45:04.96548Z	npm warn EBADENGINE   required: { node: '>=22.0.0' },
+2026-11-27T20:45:04.96552Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.965552Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.965844Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.965947Z	npm warn EBADENGINE   package: '@supabase/realtime-js@2.119.2',
+2026-11-27T20:45:04.966025Z	npm warn EBADENGINE   required: { node: '>=22.0.0' },
+2026-11-27T20:45:04.96612Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.966186Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.966224Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.966253Z	npm warn EBADENGINE   package: '@supabase/storage-js@2.119.2',
+2026-11-27T20:45:04.966292Z	npm warn EBADENGINE   required: { node: '>=22.0.0' },
+2026-11-27T20:45:04.966407Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.966488Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.966532Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.96657Z	npm warn EBADENGINE   package: '@supabase/supabase-js@2.119.2',
+2026-11-27T20:45:04.966604Z	npm warn EBADENGINE   required: { node: '>=22.0.0' },
+2026-11-27T20:45:04.966641Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.966697Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.968148Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.968381Z	npm warn EBADENGINE   package: 'electron@45.5.0',
+2026-11-27T20:45:04.968445Z	npm warn EBADENGINE   required: { node: '>= 22.12.0' },
+2026-11-27T20:45:04.968517Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.968571Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.96871Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.968868Z	npm warn EBADENGINE   package: 'html2canvas-pro@2.6.4',
+2026-11-27T20:45:04.969043Z	npm warn EBADENGINE   required: { node: '>=24.0.0' },
+2026-11-27T20:45:04.969221Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.969358Z	npm warn EBADENGINE }
+2026-11-27T20:45:04.969538Z	npm warn EBADENGINE Unsupported engine {
+2026-11-27T20:45:04.969685Z	npm warn EBADENGINE   package: 'node-abi@4.43.0',
+2026-11-27T20:45:04.969829Z	npm warn EBADENGINE   required: { node: '>=22.12.0' },
+2026-11-27T20:45:04.969974Z	npm warn EBADENGINE   current: { node: 'v20.20.0', npm: '10.8.2' }
+2026-11-27T20:45:04.970118Z	npm warn EBADENGINE }
+2026-11-27T20:45:07.846534Z	npm warn deprecated inflight@1.0.6: This module is not supported, and leaks memory. Do not use it. Check out lru-cache if you want a good and tested way to coalesce async requests by a key value, which is much more comprehensive and powerful.
+2026-11-27T20:45:07.847894Z	npm warn deprecated glob@7.2.3: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
+2026-11-27T20:45:08.6462Z	npm warn deprecated node-domexception@1.0.0: Use your platform's native DOMException instead
+2026-11-27T20:45:08.844859Z	npm warn deprecated boolean@3.2.0: Package no longer supported. Contact Support at https://www.npmjs.com/support for more info.
+2026-11-27T20:45:09.247104Z	npm warn deprecated rimraf@2.6.3: Rimraf versions prior to v4 are no longer supported
+2026-11-27T20:45:14.714591Z	
+2026-11-27T20:45:14.714921Z	added 635 packages, and audited 642 packages in 10s
+2026-11-27T20:45:14.715112Z	
+2026-11-27T20:45:14.715267Z	94 packages are looking for funding
+2026-11-27T20:45:14.71532Z	  run `npm fund` for details
+2026-11-27T20:45:14.736678Z	
+2026-11-27T20:45:14.736851Z	6 moderate severity vulnerabilities
+2026-11-27T20:45:14.736905Z	
+2026-11-27T20:45:14.736952Z	To address issues that do not require attention, run:
+2026-11-27T20:45:14.736989Z	  npm audit fix
+2026-11-27T20:45:14.737047Z	
+2026-11-27T20:45:14.737099Z	To address all issues (including breaking changes), run:
+2026-11-27T20:45:14.737152Z	  npm audit fix --force
+2026-11-27T20:45:14.7372Z	
+2026-11-27T20:45:14.737239Z	Run `npm audit` for details.
+2026-11-27T20:45:14.767498Z	Executing user command: npm run build
+2026-11-27T20:45:15.00105Z	
+2026-11-27T20:45:15.001326Z	> react-example@0.0.0 build
+2026-11-27T20:45:15.001395Z	> vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs
+2026-11-27T20:45:15.001438Z	
+2026-11-27T20:45:15.614376Z	[36mvite v6.4.6 [32mbuilding for production...[36m[39m
+2026-11-27T20:45:15.700275Z	transforming...
+2026-11-27T20:45:26.311722Z	[32m✓[39m 3913 modules transformed.
+2026-11-27T20:45:26.664149Z	[33msrc/pages/PriceTable.tsx (338:23): Use of eval in "src/pages/PriceTable.tsx" is strongly discouraged as it poses security risks and may cause issues with minification.[39m
+2026-11-27T20:45:26.664813Z	[33msrc/pages/PriceTable.tsx (371:27): Use of eval in "src/pages/PriceTable.tsx" is strongly discouraged as it poses security risks and may cause issues with minification.[39m
+2026-11-27T20:45:27.143499Z	rendering chunks...
+2026-11-27T20:45:27.595808Z	[33m[plugin vite:reporter] 
+2026-11-27T20:45:27.596083Z	(!) /opt/buildhome/repo/src/services/realtime.ts is dynamically imported by /opt/buildhome/repo/src/App.tsx but also statically imported by /opt/buildhome/repo/src/components/SyncDiagnosticModal.tsx, /opt/buildhome/repo/src/pages/Sales.tsx, /opt/buildhome/repo/src/services/db.ts, /opt/buildhome/repo/src/services/syncQueue.ts, dynamic import will not move module into another chunk.
+2026-11-27T20:45:27.596183Z	[39m
+2026-11-27T20:45:27.597551Z	[33m[plugin vite:reporter] 
+2026-11-27T20:45:27.597786Z	(!) /opt/buildhome/repo/src/services/syncQueue.ts is dynamically imported by /opt/buildhome/repo/src/App.tsx but also statically imported by /opt/buildhome/repo/src/components/SyncDiagnosticModal.tsx, /opt/buildhome/repo/src/services/db.ts, dynamic import will not move module into another chunk.
+2026-11-27T20:45:27.597848Z	[39m
+2026-11-27T20:45:27.597897Z	[33m[plugin vite:reporter] 
+2026-11-27T20:45:27.597998Z	(!) /opt/buildhome/repo/src/services/db.ts is dynamically imported by /opt/buildhome/repo/src/App.tsx, /opt/buildhome/repo/src/types/AuthContext.tsx but also statically imported by /opt/buildhome/repo/src/components/DeviceLinkSection.tsx, /opt/buildhome/repo/src/components/Layout.tsx, /opt/buildhome/repo/src/components/StorageExplorer.tsx, /opt/buildhome/repo/src/components/SyncDiagnosticModal.tsx, /opt/buildhome/repo/src/pages/Clients.tsx, /opt/buildhome/repo/src/pages/ConsolesStock.tsx, /opt/buildhome/repo/src/pages/Dashboard.tsx, /opt/buildhome/repo/src/pages/GiftsAndAccessories.tsx, /opt/buildhome/repo/src/pages/GuaranteeNote.tsx, /opt/buildhome/repo/src/pages/Invoices.tsx, /opt/buildhome/repo/src/pages/Login.tsx, /opt/buildhome/repo/src/pages/Notes.tsx, /opt/buildhome/repo/src/pages/PriceTable.tsx, /opt/buildhome/repo/src/pages/Products.tsx, /opt/buildhome/repo/src/pages/ProfitManagement.tsx, /opt/buildhome/repo/src/pages/Sales.tsx, /opt/buildhome/repo/src/pages/Settings.tsx, /opt/buildhome/repo/src/pages/Suppliers.tsx, /opt/buildhome/repo/src/pages/Users.tsx, /opt/buildhome/repo/src/pages/fiscal/FiscalHub.tsx, /opt/buildhome/repo/src/services/backupService.ts, /opt/buildhome/repo/src/services/clientLinkService.ts, /opt/buildhome/repo/src/services/fixDuplicates.ts, dynamic import will not move module into another chunk.
+2026-11-27T20:45:27.598079Z	[39m
+2026-11-27T20:45:27.668706Z	computing gzip size...
+2026-11-27T20:45:27.707682Z	[2mdist/[22m[32mindex.html                                 [39m[1m[2m  6.61 kB[22m[1m[22m[2m │ gzip:   2.35 kB[22m
+2026-11-27T20:45:27.707963Z	[2mdist/[22m[2massets/[22m[35mindex-D43-N4BA.css                  [39m[1m[2m204.92 kB[22m[1m[22m[2m │ gzip:  26.44 kB[22m
+2026-11-27T20:45:27.70803Z	[2mdist/[22m[2massets/[22m[36mloader-circle-C5p6FD5w.js           [39m[1m[2m  0.31 kB[22m[1m[22m[2m │ gzip:   0.26 kB[22m
+2026-11-27T20:45:27.70808Z	[2mdist/[22m[2massets/[22m[36mplus-D5w4zv_T.js                    [39m[1m[2m  0.33 kB[22m[1m[22m[2m │ gzip:   0.25 kB[22m
+2026-11-27T20:45:27.708128Z	[2mdist/[22m[2massets/[22m[36mclock-9qc7AeuD.js                   [39m[1m[2m  0.34 kB[22m[1m[22m[2m │ gzip:   0.27 kB[22m
+2026-11-27T20:45:27.708193Z	[2mdist/[22m[2massets/[22m[36marrow-right-5IEXQeSu.js             [39m[1m[2m  0.34 kB[22m[1m[22m[2m │ gzip:   0.27 kB[22m
+2026-11-27T20:45:27.708284Z	[2mdist/[22m[2massets/[22m[36marrow-left-C_Jd6BHY.js              [39m[1m[2m  0.34 kB[22m[1m[22m[2m │ gzip:   0.27 kB[22m
+2026-11-27T20:45:27.708388Z	[2mdist/[22m[2massets/[22m[36msearch-8Rv5nH4r.js                  [39m[1m[2m  0.34 kB[22m[1m[22m[2m │ gzip:   0.27 kB[22m
+2026-11-27T20:45:27.708461Z	[2mdist/[22m[2massets/[22m[36mcircle-check-DrmSsh2h.js            [39m[1m[2m  0.35 kB[22m[1m[22m[2m │ gzip:   0.27 kB[22m
+2026-11-27T20:45:27.708524Z	[2mdist/[22m[2massets/[22m[36mweb-B43ZAlWO.js                     [39m[1m[2m  0.35 kB[22m[1m[22m[2m │ gzip:   0.19 kB[22m
+2026-11-27T20:45:27.708582Z	[2mdist/[22m[2massets/[22m[36mweb-CMQulK2C.js                     [39m[1m[2m  0.36 kB[22m[1m[22m[2m │ gzip:   0.25 kB[22m
+2026-11-27T20:45:27.708633Z	[2mdist/[22m[2massets/[22m[36minfo-D_KO8UKe.js                    [39m[1m[2m  0.37 kB[22m[1m[22m[2m │ gzip:   0.28 kB[22m
+2026-11-27T20:45:27.708694Z	[2mdist/[22m[2massets/[22m[36mrotate-ccw-B5X52Pwp.js              [39m[1m[2m  0.37 kB[22m[1m[22m[2m │ gzip:   0.29 kB[22m
+2026-11-27T20:45:27.708769Z	[2mdist/[22m[2massets/[22m[36mlock-nQlrIFf4.js                    [39m[1m[2m  0.37 kB[22m[1m[22m[2m │ gzip:   0.29 kB[22m
+2026-11-27T20:45:27.708836Z	[2mdist/[22m[2massets/[22m[36mcredit-card-WjUJT1ML.js             [39m[1m[2m  0.38 kB[22m[1m[22m[2m │ gzip:   0.29 kB[22m
+2026-11-27T20:45:27.70888Z	[2mdist/[22m[2massets/[22m[36mmail-DyiaClnh.js                    [39m[1m[2m  0.39 kB[22m[1m[22m[2m │ gzip:   0.31 kB[22m
+2026-11-27T20:45:27.708918Z	[2mdist/[22m[2massets/[22m[36mdollar-sign-DFXsTFal.js             [39m[1m[2m  0.39 kB[22m[1m[22m[2m │ gzip:   0.30 kB[22m
+2026-11-27T20:45:27.70897Z	[2mdist/[22m[2massets/[22m[36msquare-check-big-snzeKtUQ.js        [39m[1m[2m  0.40 kB[22m[1m[22m[2m │ gzip:   0.30 kB[22m
+2026-11-27T20:45:27.709031Z	[2mdist/[22m[2massets/[22m[36mupload-3fXgSAHQ.js                  [39m[1m[2m  0.40 kB[22m[1m[22m[2m │ gzip:   0.30 kB[22m
+2026-11-27T20:45:27.709089Z	[2mdist/[22m[2massets/[22m[36mcopy-nzqAgOOs.js                    [39m[1m[2m  0.40 kB[22m[1m[22m[2m │ gzip:   0.31 kB[22m
+2026-11-27T20:45:27.70915Z	[2mdist/[22m[2massets/[22m[36mdownload-DflfSHLZ.js                [39m[1m[2m  0.41 kB[22m[1m[22m[2m │ gzip:   0.30 kB[22m
+2026-11-27T20:45:27.709207Z	[2mdist/[22m[2massets/[22m[36mactivity-hyati_8L.js                [39m[1m[2m  0.41 kB[22m[1m[22m[2m │ gzip:   0.30 kB[22m
+2026-11-27T20:45:27.709276Z	[2mdist/[22m[2massets/[22m[36mpen-DLeoLnP6.js                     [39m[1m[2m  0.41 kB[22m[1m[22m[2m │ gzip:   0.31 kB[22m
+2026-11-27T20:45:27.709344Z	[2mdist/[22m[2massets/[22m[36mhistory-CGWuSk8c.js                 [39m[1m[2m  0.41 kB[22m[1m[22m[2m │ gzip:   0.30 kB[22m
+2026-11-27T20:45:27.70943Z	[2mdist/[22m[2massets/[22m[36mmessage-circle-C9RiFy9-.js          [39m[1m[2m  0.41 kB[22m[1m[22m[2m │ gzip:   0.31 kB[22m
+2026-11-27T20:45:27.709491Z	[2mdist/[22m[2massets/[22m[36mdatabase-MUKKn-Kr.js                [39m[1m[2m  0.42 kB[22m[1m[22m[2m │ gzip:   0.31 kB[22m
+2026-11-27T20:45:27.709549Z	[2mdist/[22m[2massets/[22m[36mcircle-alert-DxLpZTH3.js            [39m[1m[2m  0.42 kB[22m[1m[22m[2m │ gzip:   0.29 kB[22m
+2026-11-27T20:45:27.709596Z	[2mdist/[22m[2massets/[22m[36mmap-pin-BvVmTAxb.js                 [39m[1m[2m  0.43 kB[22m[1m[22m[2m │ gzip:   0.33 kB[22m
+2026-11-27T20:45:27.709639Z	[2mdist/[22m[2massets/[22m[36mlink-DIR-8UnS.js                    [39m[1m[2m  0.43 kB[22m[1m[22m[2m │ gzip:   0.30 kB[22m
+2026-11-27T20:45:27.70969Z	[2mdist/[22m[2massets/[22m[36mcalendar-BYOWP3-M.js                [39m[1m[2m  0.43 kB[22m[1m[22m[2m │ gzip:   0.31 kB[22m
+2026-11-27T20:45:27.709752Z	[2mdist/[22m[2massets/[22m[36mshield-CQM7w1nL.js                  [39m[1m[2m  0.44 kB[22m[1m[22m[2m │ gzip:   0.33 kB[22m
+2026-11-27T20:45:27.709812Z	[2mdist/[22m[2massets/[22m[36mpen-line-LE3P3xAH.js                [39m[1m[2m  0.45 kB[22m[1m[22m[2m │ gzip:   0.33 kB[22m
+2026-11-27T20:45:27.709875Z	[2mdist/[22m[2massets/[22m[36msend-CHJUgDNr.js                    [39m[1m[2m  0.46 kB[22m[1m[22m[2m │ gzip:   0.34 kB[22m
+2026-11-27T20:45:27.709922Z	[2mdist/[22m[2massets/[22m[36mshield-check-B7g1z-Dj.js            [39m[1m[2m  0.49 kB[22m[1m[22m[2m │ gzip:   0.35 kB[22m
+2026-11-27T20:45:27.709959Z	[2mdist/[22m[2massets/[22m[36mprinter-Cp9ANAuI.js                 [39m[1m[2m  0.49 kB[22m[1m[22m[2m │ gzip:   0.34 kB[22m
+2026-11-27T20:45:27.709997Z	[2mdist/[22m[2massets/[22m[36mphone-Cb8Bg5Vr.js                   [39m[1m[2m  0.50 kB[22m[1m[22m[2m │ gzip:   0.33 kB[22m
+2026-11-27T20:45:27.71005Z	[2mdist/[22m[2massets/[22m[36mtrash-2-DAan80j9.js                 [39m[1m[2m  0.50 kB[22m[1m[22m[2m │ gzip:   0.32 kB[22m
+2026-11-27T20:45:27.71011Z	[2mdist/[22m[2massets/[22m[36mcamera-BZl3GxAh.js                  [39m[1m[2m  0.51 kB[22m[1m[22m[2m │ gzip:   0.35 kB[22m
+2026-11-27T20:45:27.710185Z	[2mdist/[22m[2massets/[22m[36mshare-2-CyoKbQ67.js                 [39m[1m[2m  0.53 kB[22m[1m[22m[2m │ gzip:   0.34 kB[22m
+2026-11-27T20:45:27.710376Z	[2mdist/[22m[2massets/[22m[36mbuilding-2-DiXAs0Uj.js              [39m[1m[2m  0.56 kB[22m[1m[22m[2m │ gzip:   0.34 kB[22m
+2026-11-27T20:45:27.710541Z	[2mdist/[22m[2massets/[22m[36msliders-vertical-B7jbVarf.js        [39m[1m[2m  0.60 kB[22m[1m[22m[2m │ gzip:   0.34 kB[22m
+2026-11-27T20:45:27.710698Z	[2mdist/[22m[2massets/[22m[36mpermissionUtils-CVsFYmqk.js         [39m[1m[2m  0.61 kB[22m[1m[22m[2m │ gzip:   0.39 kB[22m
+2026-11-27T20:45:27.710753Z	[2mdist/[22m[2massets/[22m[36mfixDuplicates-DZ6P6MDb.js           [39m[1m[2m  0.63 kB[22m[1m[22m[2m │ gzip:   0.32 kB[22m
+2026-11-27T20:45:27.710789Z	[2mdist/[22m[2massets/[22m[36mgamepad-2-DC8O0sdH.js               [39m[1m[2m  0.79 kB[22m[1m[22m[2m │ gzip:   0.49 kB[22m
+2026-11-27T20:45:27.710822Z	[2mdist/[22m[2massets/[22m[36mweb-dTL34CN-.js                     [39m[1m[2m  0.84 kB[22m[1m[22m[2m │ gzip:   0.40 kB[22m
+2026-11-27T20:45:27.710854Z	[2mdist/[22m[2massets/[22m[36mzoom-out-CP1izB7q.js                [39m[1m[2m  0.85 kB[22m[1m[22m[2m │ gzip:   0.34 kB[22m
+2026-11-27T20:45:27.710887Z	[2mdist/[22m[2massets/[22m[36mvolume-2-BaqPpkN5.js                [39m[1m[2m  0.88 kB[22m[1m[22m[2m │ gzip:   0.45 kB[22m
+2026-11-27T20:45:27.710942Z	[2mdist/[22m[2massets/[22m[36mwallet-BjhAlFtG.js                  [39m[1m[2m  0.92 kB[22m[1m[22m[2m │ gzip:   0.44 kB[22m
+2026-11-27T20:45:27.710999Z	[2mdist/[22m[2massets/[22m[36mpencil-DY3g9bOE.js                  [39m[1m[2m  0.99 kB[22m[1m[22m[2m │ gzip:   0.46 kB[22m
+2026-11-27T20:45:27.711041Z	[2mdist/[22m[2massets/[22m[36mConfirmationModal-CeSy9P8C.js       [39m[1m[2m  1.71 kB[22m[1m[22m[2m │ gzip:   0.74 kB[22m
+2026-11-27T20:45:27.711079Z	[2mdist/[22m[2massets/[22m[36museMutation-ClA--x3D.js             [39m[1m[2m  3.17 kB[22m[1m[22m[2m │ gzip:   1.28 kB[22m
+2026-11-27T20:45:27.711121Z	[2mdist/[22m[2massets/[22m[36mLoadingScreen-DJla4Roi.js           [39m[1m[2m  4.52 kB[22m[1m[22m[2m │ gzip:   1.96 kB[22m
+2026-11-27T20:45:27.711171Z	[2mdist/[22m[2massets/[22m[36mweb-DgmaATX5.js                     [39m[1m[2m  4.59 kB[22m[1m[22m[2m │ gzip:   1.36 kB[22m
+2026-11-27T20:45:27.711204Z	[2mdist/[22m[2massets/[22m[36mInvoices-BQhCtWc2.js                [39m[1m[2m  4.71 kB[22m[1m[22m[2m │ gzip:   1.82 kB[22m
+2026-11-27T20:45:27.711242Z	[2mdist/[22m[2massets/[22m[36mSuppliers-BVtkngVj.js               [39m[1m[2m  5.23 kB[22m[1m[22m[2m │ gzip:   1.75 kB[22m
+2026-11-27T20:45:27.711273Z	[2mdist/[22m[2massets/[22m[36mweb-DWq0Z5Zm.js                     [39m[1m[2m  6.66 kB[22m[1m[22m[2m │ gzip:   2.11 kB[22m
+2026-11-27T20:45:27.711304Z	[2mdist/[22m[2massets/[22m[36mweb-CUFOm4Lu.js                     [39m[1m[2m  8.74 kB[22m[1m[22m[2m │ gzip:   2.98 kB[22m
+2026-11-27T20:45:27.711336Z	[2mdist/[22m[2massets/[22m[36mSyncDiagnosticModal-BogkJ65L.js     [39m[1m[2m  8.74 kB[22m[1m[22m[2m │ gzip:   2.64 kB[22m
+2026-11-27T20:45:27.711392Z	[2mdist/[22m[2massets/[22m[36mConsolesStock-Daq-MPBu.js           [39m[1m[2m  9.72 kB[22m[1m[22m[2m │ gzip:   2.94 kB[22m
+2026-11-27T20:45:27.711431Z	[2mdist/[22m[2massets/[22m[36mProducts-4vHg5K0N.js                [39m[1m[2m  9.75 kB[22m[1m[22m[2m │ gzip:   2.74 kB[22m
+2026-11-27T20:45:27.711466Z	[2mdist/[22m[2massets/[22m[36mWhatsAppStatusModal-BzycmTCS.js     [39m[1m[2m 12.33 kB[22m[1m[22m[2m │ gzip:   3.78 kB[22m
+2026-11-27T20:45:27.711516Z	[2mdist/[22m[2massets/[22m[36mLogin-ISS0gGzV.js                   [39m[1m[2m 13.02 kB[22m[1m[22m[2m │ gzip:   3.86 kB[22m
+2026-11-27T20:45:27.711558Z	[2mdist/[22m[2massets/[22m[36mClientPhotoCapture-CgxTQTSo.js      [39m[1m[2m 13.95 kB[22m[1m[22m[2m │ gzip:   4.44 kB[22m
+2026-11-27T20:45:27.711599Z	[2mdist/[22m[2massets/[22m[36mUsers-Bjyno5nG.js                   [39m[1m[2m 19.85 kB[22m[1m[22m[2m │ gzip:   5.31 kB[22m
+2026-11-27T20:45:27.711642Z	[2mdist/[22m[2massets/[22m[36mbackgroundService-DBye0wQW.js       [39m[1m[2m 24.43 kB[22m[1m[22m[2m │ gzip:   9.09 kB[22m
+2026-11-27T20:45:27.711686Z	[2mdist/[22m[2massets/[22m[36mPromissoryNoteDocument-5-9HS1On.js  [39m[1m[2m 24.59 kB[22m[1m[22m[2m │ gzip:   7.45 kB[22m
+2026-11-27T20:45:27.711723Z	[2mdist/[22m[2massets/[22m[36mpurify.es-BKvm9NlY.js               [39m[1m[2m 31.55 kB[22m[1m[22m[2m │ gzip:  12.23 kB[22m
+2026-11-27T20:45:27.711773Z	[2mdist/[22m[2massets/[22m[36mNotes-B93NIR3A.js                   [39m[1m[2m 42.35 kB[22m[1m[22m[2m │ gzip:  11.24 kB[22m
+2026-11-27T20:45:27.711842Z	[2mdist/[22m[2massets/[22m[36mPriceTable-2f50BN_2.js              [39m[1m[2m 43.28 kB[22m[1m[22m[2m │ gzip:   9.39 kB[22m
+2026-11-27T20:45:27.7119Z	[2mdist/[22m[2massets/[22m[36mGiftsAndAccessories-C1o4nUrp.js     [39m[1m[2m 44.01 kB[22m[1m[22m[2m │ gzip:   7.55 kB[22m
+2026-11-27T20:45:27.71196Z	[2mdist/[22m[2massets/[22m[36mProfitManagement-D8ZCOiNL.js        [39m[1m[2m 48.36 kB[22m[1m[22m[2m │ gzip:  13.80 kB[22m
+2026-11-27T20:45:27.712024Z	[2mdist/[22m[2massets/[22m[36mDashboard-DwlFILKU.js               [39m[1m[2m 49.00 kB[22m[1m[22m[2m │ gzip:  13.23 kB[22m
+2026-11-27T20:45:27.712088Z	[2mdist/[22m[2massets/[22m[36mClientSignature-D8Vi-GVB.js         [39m[1m[2m 49.34 kB[22m[1m[22m[2m │ gzip:  12.19 kB[22m
+2026-11-27T20:45:27.712146Z	[2mdist/[22m[2massets/[22m[36mFiscalHub-Dl5p9qxh.js               [39m[1m[2m 51.03 kB[22m[1m[22m[2m │ gzip:  11.32 kB[22m
+2026-11-27T20:45:27.712208Z	[2mdist/[22m[2massets/[22m[36mGuaranteeNote-CEfVAseI.js           [39m[1m[2m 62.58 kB[22m[1m[22m[2m │ gzip:  15.91 kB[22m
+2026-11-27T20:45:27.712259Z	[2mdist/[22m[2massets/[22m[36mClientRemoteRegister-DUIrv4e0.js    [39m[1m[2m 67.54 kB[22m[1m[22m[2m │ gzip:  15.33 kB[22m
+2026-11-27T20:45:27.712314Z	[2mdist/[22m[2massets/[22m[36mClients-DGl7f2-v.js                 [39m[1m[2m 75.33 kB[22m[1m[22m[2m │ gzip:  15.99 kB[22m
+2026-11-27T20:45:27.712365Z	[2mdist/[22m[2massets/[22m[36mSales-BHRUzZZS.js                   [39m[1m[2m 93.85 kB[22m[1m[22m[2m │ gzip:  23.60 kB[22m
+2026-11-27T20:45:27.712405Z	[2mdist/[22m[2massets/[22m[36mreact-Cx_OgSm_.js                   [39m[1m[2m128.88 kB[22m[1m[22m[2m │ gzip:  42.37 kB[22m
+2026-11-27T20:45:27.712448Z	[2mdist/[22m[2massets/[22m[36mindex.es-EwXN5C-O.js                [39m[1m[2m159.78 kB[22m[1m[22m[2m │ gzip:  53.56 kB[22m
+2026-11-27T20:45:27.712487Z	[2mdist/[22m[2massets/[22m[36mhtml2canvas.esm-QH1iLAAe.js         [39m[1m[2m202.38 kB[22m[1m[22m[2m │ gzip:  48.04 kB[22m
+2026-11-27T20:45:27.712527Z	[2mdist/[22m[2massets/[22m[36mSettings-DQXoCUAG.js                [39m[1m[2m219.45 kB[22m[1m[22m[2m │ gzip:  49.04 kB[22m
+2026-11-27T20:45:27.712563Z	[2mdist/[22m[2massets/[22m[36mhtml2canvas-pro.esm-CACeU-PD.js     [39m[1m[2m226.88 kB[22m[1m[22m[2m │ gzip:  69.33 kB[22m
+2026-11-27T20:45:27.712602Z	[2mdist/[22m[2massets/[22m[36mjspdf.es.min-Cy-p14hA.js            [39m[1m[2m390.83 kB[22m[1m[22m[2m │ gzip: 128.85 kB[22m
+2026-11-27T20:45:27.712649Z	[2mdist/[22m[2massets/[22m[36mBarChart-4cV3wJFb.js                [39m[1m[2m431.53 kB[22m[1m[22m[2m │ gzip: 124.40 kB[22m
+2026-11-27T20:45:27.712703Z	[2mdist/[22m[2massets/[22m[36mindex-BjrRj31n.js                   [39m[1m[2m701.02 kB[22m[1m[22m[2m │ gzip: 206.46 kB[22m
+2026-11-27T20:45:27.712757Z	[32m✓ built in 12.05s[39m
+2026-11-27T20:45:27.832685Z	
+2026-11-27T20:45:27.832935Z	  dist/server.cjs      100.7kb
+2026-11-27T20:45:27.833003Z	  dist/server.cjs.map  181.5kb
+2026-11-27T20:45:27.833049Z	
+2026-11-27T20:45:27.833085Z	⚡ Done in 11ms
+2026-11-27T20:45:27.846622Z	Finished
+2026-11-27T20:45:28.348034Z	Checking for configuration in a Wrangler configuration file (BETA)
+2026-11-27T20:45:28.348434Z	
+2026-11-27T20:45:28.348551Z	Found wrangler.toml file. Reading build configuration...
+2026-11-27T20:45:28.353633Z	pages_build_output_dir: dist
+2026-11-27T20:45:28.353785Z	Build environment variables: (none found)
+2026-11-27T20:45:28.458007Z	Successfully read the Wrangler configuration file.
+2026-11-27T20:45:28.458834Z	Found Functions directory at /functions. Uploading.
+2026-11-27T20:45:28.462971Z	 ⛅️ wrangler 3.114.17
+2026-11-27T20:45:28.463107Z	-------------------
+2026-11-27T20:45:29.063459Z	✨ Compiled Worker successfully
+2026-11-27T20:45:29.149123Z	Validating asset output directory
+2026-11-27T20:45:30.282113Z	Deploying your site to Cloudflare's global network...
+2026-11-27T20:45:31.181529Z	Parsed 0 valid redirect rules.
+2026-11-27T20:45:31.181937Z	Found invalid redirect lines:
+2026-11-27T20:45:31.182055Z	  - #1: /*    /index.html   200
+2026-11-27T20:45:31.182125Z	    Infinite loop detected in this rule and has been ignored. This will cause a redirect to strip `.html` or `/index` and end up triggering this rule again. Please fix or remove this rule to silence this warning.
+2026-11-27T20:45:31.182184Z	Parsed 3 valid header rules.
+2026-11-27T20:45:32.119499Z	Uploading... (29/114)
+2026-11-27T20:45:32.792655Z	Uploading... (57/114)
+2026-11-27T20:45:32.89533Z	Uploading... (85/114)
+2026-11-27T20:45:33.107353Z	Uploading... (114/114)
+2026-11-27T20:45:33.107679Z	✨ Success! Uploaded 85 files (29 already uploaded) (1.30 sec)
+2026-11-27T20:45:33.10776Z	
+2026-11-27T20:45:33.542552Z	✨ Upload complete!
+2026-11-27T20:45:35.644249Z	Success: Assets published!
+2026-11-27T20:45:36.296199Z	Error: Failed to publish your Function. Got error: Error 8000022: Invalid database UUID (godshop-db). Check your database UUID and try again.
