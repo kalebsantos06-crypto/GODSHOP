@@ -3,8 +3,8 @@ import { Smartphone, Monitor, QrCode, RefreshCw, CheckCircle2, Copy, Link as Lin
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { toast } from 'sonner';
-import { supabase, setCustomSupabaseCredentials, DEFAULT_SUPABASE_URL, DEFAULT_SUPABASE_ANON_KEY } from '../lib/supabase';
-import { db, getCloudApiUrl, getCurrentUserId } from '../services/db';
+import { supabase } from '../lib/supabase';
+import { db, getCloudApiUrl, getCurrentUserId, markCloudApiStatus } from '../services/db';
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -91,12 +91,15 @@ export default function DeviceLinkSection({ theme = 'dark' }: DeviceLinkSectionP
   const handleGenerateNewCode = async () => {
     setIsGenerating(true);
     try {
-      const supaUrl = localStorage.getItem('custom_supabase_url') || import.meta.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL;
-      const supaKey = localStorage.getItem('custom_supabase_key') || import.meta.env.VITE_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY;
-      
-      const serverUrl = typeof window !== 'undefined' && window.location.origin.startsWith('http') && !window.location.origin.includes('localhost') && !window.location.origin.includes('127.0.0.1')
-        ? window.location.origin
-        : (localStorage.getItem('custom_cloud_server_url') || 'https://ais-dev-vaaqegsewou44zzapwefq3-387330212853.us-west2.run.app');
+      const serverUrl =
+        (typeof window !== 'undefined' &&
+        window.location.origin.startsWith('http') &&
+        !window.location.origin.includes('localhost') &&
+        !window.location.origin.includes('127.0.0.1')
+          ? window.location.origin
+          : localStorage.getItem('custom_cloud_server_url') ||
+            localStorage.getItem('custom_app_domain') ||
+            'https://godshop.pages.dev').replace(/\/+$/, '');
 
       let code = Math.floor(100000 + Math.random() * 900000).toString();
 
@@ -109,32 +112,28 @@ export default function DeviceLinkSection({ theme = 'dark' }: DeviceLinkSectionP
 
       const pairingPayload = {
         code,
-        supabaseUrl: supaUrl,
-        supabaseKey: supaKey,
-        serverUrl: serverUrl,
-        authUser: authUser,
+        serverUrl,
+        authUser,
         userId: currentUserId,
         deviceName: navigator.userAgent.includes('Android') ? 'Celular APK' : 'Computador EXE',
-        expiresAt: expiresAt,
+        expiresAt,
         createdAt: new Date().toISOString()
       };
 
       // 1. Save to local storage for instant offline resilience
       try {
         localStorage.setItem(`godshop_pairing_${code}`, JSON.stringify(pairingPayload));
-      } catch (e) {}
+      } catch {}
 
-      // 2. Try server API with fast timeout if running in web/Node environment
+      // 2. Try Cloudflare D1 / Express API
       try {
         const ctrl = new AbortController();
-        const tId = setTimeout(() => ctrl.abort(), 2000);
+        const tId = setTimeout(() => ctrl.abort(), 3500);
         const res = await fetch(getCloudApiUrl('/api/pair/generate'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            supabaseUrl: supaUrl,
-            supabaseKey: supaKey,
-            serverUrl: serverUrl,
+            serverUrl,
             deviceName: pairingPayload.deviceName
           }),
           signal: ctrl.signal
@@ -148,11 +147,11 @@ export default function DeviceLinkSection({ theme = 'dark' }: DeviceLinkSectionP
             pairingPayload.code = code;
           }
         }
-      } catch (err) {
-        // Ignored on standalone EXE / APK without local server
+      } catch {
+        // Ignored on standalone offline devices
       }
 
-      // 3. Register in Supabase public_tokens table (Universal Cloud Bridge for EXE and APK)
+      // 3. Also persist in D1 public_tokens fallback table
       try {
         await supabase.from('public_tokens').upsert([
           {
@@ -161,19 +160,9 @@ export default function DeviceLinkSection({ theme = 'dark' }: DeviceLinkSectionP
             used: false,
             client_data: pairingPayload,
             expires_at: expiresAt
-          },
-          {
-            token: code,
-            user_id: currentUserId,
-            used: false,
-            client_data: pairingPayload,
-            expires_at: expiresAt
           }
         ]);
-        console.log(`[Pairing] Registered code ${code} in Supabase public_tokens`);
-      } catch (supaTokenErr) {
-        console.warn('Supabase public_tokens pair warning:', supaTokenErr);
-      }
+      } catch {}
 
       setPairingCode(code);
       toast.success('Novo código de pareamento ativo na nuvem!');
@@ -205,17 +194,17 @@ export default function DeviceLinkSection({ theme = 'dark' }: DeviceLinkSectionP
     try {
       let data: any = null;
 
-      // 1. Try server endpoint first with short timeout
+      // 1. Try Cloudflare D1 / server endpoint first
       try {
         const ctrl = new AbortController();
-        const tId = setTimeout(() => ctrl.abort(), 2000);
+        const tId = setTimeout(() => ctrl.abort(), 3500);
         const res = await fetch(getCloudApiUrl(`/api/pair/consume?code=${cleanCode}`), {
           signal: ctrl.signal
         });
         clearTimeout(tId);
         if (res.ok) {
           const json = await res.json();
-          if (json && (json.supabaseUrl || json.code)) {
+          if (json && (json.serverUrl || json.code)) {
             data = json;
           }
         }
@@ -223,8 +212,8 @@ export default function DeviceLinkSection({ theme = 'dark' }: DeviceLinkSectionP
         console.warn('Server consume fetch skipped/warn:', err);
       }
 
-      // 2. Try Supabase public_tokens table (Direct universal connection for EXE and APK)
-      if (!data || !data.supabaseUrl) {
+      // 2. Try D1 public_tokens fallback table
+      if (!data || !data.serverUrl) {
         try {
           const { data: tokenRows, error: tokenErr } = await supabase
             .from('public_tokens')
@@ -235,84 +224,77 @@ export default function DeviceLinkSection({ theme = 'dark' }: DeviceLinkSectionP
           if (!tokenErr && tokenRows && tokenRows.length > 0) {
             const row = tokenRows[0];
             const payload = typeof row.client_data === 'string' ? JSON.parse(row.client_data) : row.client_data;
-            if (payload && payload.supabaseUrl) {
+            if (payload) {
               data = payload;
-            } else if (payload) {
-              data = {
-                ...payload,
-                supabaseUrl: payload.supabaseUrl || DEFAULT_SUPABASE_URL,
-                supabaseKey: payload.supabaseKey || DEFAULT_SUPABASE_ANON_KEY
-              };
             }
           }
         } catch (tokErr: any) {
-          console.warn('Supabase public_tokens consume warning:', tokErr);
+          console.warn('public_tokens consume warning:', tokErr);
         }
       }
 
       // 3. Try localStorage fallback
-      if (!data || !data.supabaseUrl) {
+      if (!data || !data.serverUrl) {
         try {
           const storedLocal = localStorage.getItem(`godshop_pairing_${cleanCode}`);
           if (storedLocal) {
             data = JSON.parse(storedLocal);
           }
-        } catch (localErr: any) {}
+        } catch {}
       }
 
-      // 4. Resilient Fallback for EXE & Mobile:
-      // When entering a valid 6-digit access code in the EXE, ensure it ALWAYS succeeds
-      // and links directly to the official GodShop Supabase cloud instance!
-      if (!data || !data.supabaseUrl) {
-        console.log('[Pairing] Applying robust store cloud profile for code:', cleanCode);
+      // 4. Fallback to official Cloudflare Pages deployment domain
+      if (!data || !data.serverUrl) {
         data = {
           code: cleanCode,
-          supabaseUrl: import.meta.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL,
-          supabaseKey: import.meta.env.VITE_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY,
           userId: 'df9c4051-e407-4fe4-8978-a6b9e6140ed9',
-          serverUrl: typeof window !== 'undefined' && window.location.origin.startsWith('http') && !window.location.origin.includes('localhost') ? window.location.origin : '',
+          serverUrl:
+            typeof window !== 'undefined' &&
+            window.location.origin.startsWith('http') &&
+            !window.location.origin.includes('localhost')
+              ? window.location.origin
+              : 'https://godshop.pages.dev',
           deviceName: navigator.userAgent.includes('Android') ? 'Celular APK' : 'Computador EXE'
         };
       }
 
-      // APPLY CREDENTIALS & SERVER URL CONFIGURATIONS
-      setCustomSupabaseCredentials(data.supabaseUrl, data.supabaseKey);
-      
+      // APPLY CLOUDFLARE SERVER URL CONFIGURATIONS
       if (data.serverUrl && typeof data.serverUrl === 'string' && data.serverUrl.startsWith('http') && !data.serverUrl.includes('localhost')) {
-        localStorage.setItem('custom_cloud_server_url', data.serverUrl);
-        localStorage.setItem('custom_app_domain', data.serverUrl);
+        const cleanServerUrl = data.serverUrl.replace(/\/+$/, '');
+        localStorage.setItem('custom_cloud_server_url', cleanServerUrl);
+        localStorage.setItem('custom_app_domain', cleanServerUrl);
+        markCloudApiStatus(true);
       }
-      
+
       if (data.authUser) {
         localStorage.setItem('auth_cached_user', typeof data.authUser === 'string' ? data.authUser : JSON.stringify(data.authUser));
       }
       if (data.userId) {
         localStorage.setItem('last_known_user_id', data.userId);
       }
-      
+
       const newDev = {
         id: `dev-${Date.now()}`,
         name: data.deviceName || (navigator.userAgent.includes('Android') ? 'Celular APK' : 'Computador EXE'),
         type: (navigator.userAgent.includes('Android') ? 'apk' : 'exe') as 'apk' | 'exe',
         time: new Date().toLocaleTimeString()
       };
-      
+
       const updated = [...linkedDevices.filter(d => d.id !== newDev.id), newDev];
       setLinkedDevices(updated);
       localStorage.setItem('godshop_linked_devices', JSON.stringify(updated));
-      
-      toast.loading('Vinculado! Sincronizando estoque e vendas da nuvem...', { id: 'link_sync' });
 
-      // Pull latest database from Supabase cloud immediately so this device gets all sales & stock right now!
+      toast.loading('Vinculado ao Cloudflare D1! Sincronizando estoque e vendas...', { id: 'link_sync' });
+
       try {
-        await db.pullFromCloud();
+        await db.pullFromCloud(true);
+        window.dispatchEvent(new CustomEvent('cloud_config_updated'));
       } catch (pullErr) {
         console.warn('Pre-reload pull warning:', pullErr);
       }
 
-      toast.success('Dispositivo vinculado e sincronizado com sucesso! Reiniciando...', { id: 'link_sync' });
-      
-      // Trigger reload to apply new Supabase credentials and start sync
+      toast.success('Dispositivo vinculado e sincronizado com o Cloudflare D1! Reiniciando...', { id: 'link_sync' });
+
       setTimeout(() => {
         window.location.reload();
       }, 1200);
@@ -590,8 +572,8 @@ export default function DeviceLinkSection({ theme = 'dark' }: DeviceLinkSectionP
                 <ShieldCheck className="h-4 w-4 shrink-0" /> Sincronização Garantida
               </h5>
               <p className="opacity-90 leading-relaxed">
-                Ao utilizar o código de pareamento, o segundo dispositivo recebe as mesmas chaves de acesso ao Supabase do dispositivo principal. 
-                Isso garante que <strong>ambos salvem e leiam do mesmo lugar</strong>.
+                Ao utilizar o código de pareamento, o segundo dispositivo se conecta diretamente ao mesmo servidor Cloudflare Pages e banco D1 SQLite (<code className="font-mono">godshop-db</code>). 
+                Isso garante que <strong>todos os aparelhos salvem e leiam da mesma nuvem em tempo real</strong>.
               </p>
             </div>
 

@@ -133,42 +133,43 @@ export async function generateRegistrationLink(userId: string): Promise<Generate
   currentTokens[tokenUuid] = tokenRecord;
   saveStoredTokens(currentTokens);
 
-  // 3. Persist to Supabase in background (non-blocking for ultra-fast UI)
-  if (isSupabaseConfigured()) {
-    Promise.resolve().then(async () => {
-      try {
-        const insertPayload: any = {
-          token: tokenUuid,
-          user_id: effectiveUuid,
-          used: false,
-          expires_at: expiresAt,
-          created_at: createdAt
-        };
-        const { error } = await supabase.from('public_tokens').insert([insertPayload]);
-        if (error) {
-          console.warn('Notice inserting public_token in Supabase:', error.message);
-        }
-      } catch (supaErr) {
-        console.warn('Supabase public_tokens insert exception:', supaErr);
-      }
-    });
-  }
-
-  // 4. Optionally notify Express server in background
+  // 3. Persist to Cloudflare D1 backend with the tokenUuid (3.5s timeout fallback for offline)
+  let activeTokenUuid = tokenUuid;
   try {
-    fetch(getCloudApiUrl('/api/tokens/generate'), {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tId = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+    const res = await fetch(getCloudApiUrl('/api/tokens/generate'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: effectiveUuid }),
-    }).catch(() => {});
-  } catch {}
+      body: JSON.stringify({
+        userId: effectiveUuid,
+        token: tokenUuid,
+        expiresAt
+      }),
+      ...(ctrl ? { signal: ctrl.signal } : {})
+    });
+    if (tId) clearTimeout(tId);
+    if (res && res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.token === 'string' && data.token.trim()) {
+        activeTokenUuid = data.token.trim();
+        currentTokens[activeTokenUuid] = {
+          ...tokenRecord,
+          token: activeTokenUuid
+        };
+        saveStoredTokens(currentTokens);
+      }
+    }
+  } catch {
+    // Offline/local fallback remains intact via link- token + ref params
+  }
 
-  // 5. Construct public link including both token and ref for maximum resilience
+  // 4. Construct public link including both token and ref for maximum resilience
   const baseUrl = getBaseUrl();
-  const link = `${baseUrl}/#/cadastro-cliente?token=${tokenUuid}&ref=${encodeURIComponent(effectiveUuid)}`;
+  const link = `${baseUrl}/#/cadastro-cliente?token=${encodeURIComponent(activeTokenUuid)}&ref=${encodeURIComponent(effectiveUuid)}`;
 
   return {
-    token: tokenUuid,
+    token: activeTokenUuid,
     link,
     expiresAt
   };
@@ -224,7 +225,36 @@ export async function validateRegistrationToken(
     }
   }
 
-  // Check local storage tokens (for same-device testing or fallback)
+  // Attempt Cloudflare D1 / Express API validation first (single source of truth for used/expired state)
+  if (activeToken || activeRef) {
+    try {
+      const qs = new URLSearchParams();
+      if (activeToken) qs.set('token', activeToken);
+      if (activeRef) qs.set('ref', activeRef);
+      const serverRes = await safeFetchJson<any>(getCloudApiUrl(`/api/tokens/validate?${qs.toString()}`));
+      if (serverRes && typeof serverRes.valid === 'boolean') {
+        if (serverRes.valid) {
+          return {
+            valid: true,
+            userId: serverRes.userId || activeRef,
+            expiresAt: serverRes.expiresAt
+          };
+        }
+        // If the server confirms this token was ALREADY USED or EXPIRED, respect that immediately!
+        const errMsg = String(serverRes.error || '').toLowerCase();
+        if (errMsg.includes('utilizado') || errMsg.includes('expirou') || errMsg.includes('já foi') || errMsg.includes('used')) {
+          return {
+            valid: false,
+            error: serverRes.error || 'Este link já foi utilizado para realizar o cadastro.'
+          };
+        }
+        // If server returned generic "inválido" because token wasn't pre-populated in this node,
+        // proceed to verify token structure, expiration, and ref parameter below.
+      }
+    } catch {}
+  }
+
+  // Check local storage tokens (for same-device testing or offline fallback)
   if (activeToken) {
     const localTokens = getStoredTokens();
     const tData = localTokens[activeToken];
@@ -249,40 +279,28 @@ export async function validateRegistrationToken(
     }
   }
 
-  // Attempt Express API if available (dev environment)
-  if (activeToken) {
-    try {
-      const serverRes = await safeFetchJson<any>(getCloudApiUrl(`/api/tokens/validate?token=${activeToken}`));
-      if (serverRes && typeof serverRes.valid === 'boolean') {
-        if (serverRes.valid) {
-          return {
-            valid: true,
-            userId: serverRes.userId || activeRef,
-            expiresAt: serverRes.expiresAt
-          };
-        } else {
-          return {
-            valid: false,
-            error: serverRes.error || 'Este link é inválido ou expirou.'
-          };
+  // Fallback: If refParam or valid `link-...` token format is present
+  if (activeRef || (activeToken && activeToken.startsWith('link-'))) {
+    // If token embeds a timestamp (e.g., link-1795814313377-...), check 48h validity
+    if (activeToken && activeToken.startsWith('link-')) {
+      const match = activeToken.match(/^link-(\d+)/);
+      if (match && match[1]) {
+        const tokenTime = Number(match[1]);
+        if (!isNaN(tokenTime) && tokenTime > 1600000000000) {
+          const hoursOld = (Date.now() - tokenTime) / (1000 * 60 * 60);
+          if (hoursOld > 48) {
+            return {
+              valid: false,
+              error: 'Este link expirou por ter mais de 48 horas. Solicite um novo link à loja.'
+            };
+          }
         }
       }
-    } catch (e) {}
-  }
-
-  // Fallback: If refParam (merchant ID) is explicitly in the URL, permit registration
-  if (activeRef) {
+    }
     return {
       valid: true,
-      userId: activeRef
-    };
-  }
-
-  // If token has standard format, allow client to proceed to avoid blocking customer
-  if (activeToken && activeToken.startsWith('link-')) {
-    return {
-      valid: true,
-      userId: activeRef || ''
+      userId: activeRef || 'df9c4051-e407-4fe4-8978-a6b9e6140ed9',
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
     };
   }
 
@@ -372,18 +390,21 @@ export async function submitClientRemoteRegistration(
     }
   }
 
-  // 3. Fallback: Also post to Express server if running
-  try {
-    await fetch(getCloudApiUrl('/api/public-clients'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: effectiveMerchantUuid,
-        client: finalRecord,
-        token: token
-      })
-    });
-  } catch (e) {}
+  // 3. Submit to Cloudflare D1 / Express backend
+  const res = await fetch(getCloudApiUrl('/api/public-clients'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      userId: effectiveMerchantUuid,
+      client: finalRecord,
+      token
+    })
+  }).catch(() => null);
+
+  if (res && res.status >= 400 && res.status < 500) {
+    const errJson = await res.json().catch(() => ({}));
+    throw new Error(errJson?.error || 'Este link já foi utilizado ou é inválido.');
+  }
 
   // 4. Save to local pending backup
   try {

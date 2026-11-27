@@ -632,7 +632,9 @@ export const canAttemptCloudApi = (): boolean => shouldAttemptCloudFetch();
 
 export const markCloudApiStatus = (available: boolean): void => {
   cloudApiAvailable = available;
-  if (!available) {
+  if (available) {
+    lastCloudApiCheck = 0;
+  } else {
     lastCloudApiCheck = Date.now();
   }
 };
@@ -664,12 +666,64 @@ export const getCloudApiUrl = (endpoint: string): string => {
     }
   }
   if (!baseUrl) {
-    // Default fallback to the latest known production URL for this project
-    baseUrl = 'https://ais-dev-vaaqegsewou44zzapwefq3-387330212853.us-west2.run.app';
+    // Default fallback to the Cloudflare Pages production domain
+    baseUrl = 'https://godshop.pages.dev';
   }
   const cleanBase = baseUrl.replace(/\/$/, '');
   const cleanEnd = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   return `${cleanBase}${cleanEnd}`;
+};
+
+export const checkD1CloudHealth = async (): Promise<{
+  ok: boolean;
+  engine?: string;
+  database?: string;
+  binding?: string;
+  url: string;
+  latencyMs?: number;
+  error?: string;
+}> => {
+  const healthUrl = getCloudApiUrl('/api/d1/health');
+  const start = Date.now();
+  try {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tId = ctrl ? setTimeout(() => ctrl.abort(), 4500) : null;
+    const res = await fetch(healthUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      ...(ctrl ? { signal: ctrl.signal } : {})
+    });
+    if (tId) clearTimeout(tId);
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
+      const json = await res.json();
+      if (json?.ok) {
+        markCloudApiStatus(true);
+        return {
+          ok: true,
+          engine: json.engine || 'cloudflare-d1-sqlite',
+          database: json.database || 'godshop-db',
+          binding: json.binding || 'DB',
+          url: getCloudApiUrl(''),
+          latencyMs: Date.now() - start
+        };
+      }
+    }
+    const errJson = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+    markCloudApiStatus(false);
+    return {
+      ok: false,
+      url: getCloudApiUrl(''),
+      error: errJson?.error || `HTTP ${res.status}`
+    };
+  } catch (e: any) {
+    markCloudApiStatus(false);
+    return {
+      ok: false,
+      url: getCloudApiUrl(''),
+      error: e?.name === 'AbortError' ? 'Tempo limite excedido' : (e?.message || 'Falha de rede')
+    };
+  }
 };
 
 export const notifyDataMutation = (table: string, action: 'create' | 'update' | 'delete', item?: any) => {
@@ -1064,11 +1118,11 @@ export const db = {
   },
 
   // Pull all tables and settings from server cloud database to local storage (single-flight + cooldown)
-  pullFromCloud: async (): Promise<{ success: boolean; message: string; count?: number; hasChanged?: boolean }> => {
+  pullFromCloud: async (force = false): Promise<{ success: boolean; message: string; count?: number; hasChanged?: boolean }> => {
     if (pullFromCloudInFlight) {
       return pullFromCloudInFlight;
     }
-    if (Date.now() - lastPullFromCloudTs < 10000) {
+    if (!force && Date.now() - lastPullFromCloudTs < 10000) {
       return { success: true, message: 'Sincronização recente já aplicada.', count: 0, hasChanged: false };
     }
 
@@ -1435,11 +1489,11 @@ export const db = {
   },
 
   // Push all local tables and settings to server cloud database (single-flight + cooldown)
-  pushToCloud: async (): Promise<{ success: boolean; message: string; data?: any }> => {
+  pushToCloud: async (force = false): Promise<{ success: boolean; message: string; data?: any }> => {
     if (pushToCloudInFlight) {
       return pushToCloudInFlight;
     }
-    if (Date.now() - lastPushToCloudTs < 4000) {
+    if (!force && Date.now() - lastPushToCloudTs < 4000) {
       return { success: true, message: 'Envio recente em dia.' };
     }
 

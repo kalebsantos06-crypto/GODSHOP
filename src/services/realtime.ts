@@ -1,13 +1,14 @@
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { QueryClient } from '@tanstack/react-query';
 
-let realtimeChannel: ReturnType<typeof supabase.channel> | null = null;
 let isConnected = false;
-let reconnectTimeout: any = null;
-let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 10;
-const INITIAL_RECONNECT_DELAY = 3000;
+let pollTimeout: any = null;
+let consecutiveFailures = 0;
+let lastStatsSignature: string | null = null;
+let isPollingInFlight = false;
+let lastKnownHealthUrl = '';
 
+const NORMAL_POLL_INTERVAL = 4500;
+const MAX_BACKOFF_INTERVAL = 30000;
 const TAB_ID = Math.random().toString(36).substring(2);
 
 // BroadcastChannel for instant local cross-tab sync
@@ -17,7 +18,7 @@ let broadcastChannel: BroadcastChannel | null = null;
 if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
   try {
     broadcastChannel = new BroadcastChannel(BC_NAME);
-  } catch (e) {
+  } catch {
     // BroadcastChannel not supported or blocked by sandboxing
   }
 }
@@ -34,286 +35,268 @@ export function broadcastLocalChange(table?: string) {
         senderId: TAB_ID,
         timestamp: Date.now()
       });
-    } catch (e) {
+    } catch {
       // Ignored
     }
   }
 }
 
-/**
- * Update local storage cache from incoming Supabase real-time record
- */
-function normalizeRealtimeFreq(val: any): 'Semanal' | 'Quinzenal' | 'Mensal' | null {
-  if (!val || typeof val !== 'string') return null;
-  const lower = val.trim().toLowerCase();
-  if (lower.startsWith('seman')) return 'Semanal';
-  if (lower.startsWith('quinzen')) return 'Quinzenal';
-  if (lower.startsWith('mens')) return 'Mensal';
-  return null;
+function buildStatsSignature(stats: any): string {
+  if (!stats || typeof stats !== 'object') return '';
+  return JSON.stringify({
+    u: stats.updated_at || '',
+    s: Number(stats.sales || 0),
+    c: Number(stats.clients || 0),
+    i: Number(stats.iphones || 0),
+    co: Number(stats.consoles || 0),
+    su: Number(stats.suppliers || 0),
+    p: Number(stats.prices || 0),
+    pr: Number(stats.products || 0),
+    pu: Number(stats.product_units || 0),
+    pur: Number(stats.purchases || 0),
+    f: Number(stats.fiscal_documents || 0),
+    g: Number(stats.gifts || 0),
+    gp: Number(stats.gift_purchases || 0),
+    gd: Number(stats.gift_dispatches || 0),
+    a: Number(stats.accessory_sales || 0),
+    pp: Number(stats.product_photos || 0),
+    cp: Number(stats.custom_payments || 0),
+    hs: Boolean(stats.has_settings)
+  });
 }
 
-function mergeSaleRecordPreservingFrequency(existing: any, incoming: any): any {
-  const existingTime = existing ? new Date(existing.updated_at || existing.created_at || 0).getTime() : 0;
-  const incomingTime = incoming ? new Date(incoming.updated_at || incoming.created_at || 0).getTime() : 0;
-  const merged = existing && existingTime > incomingTime
-    ? { ...(incoming || {}), ...(existing || {}) }
-    : { ...(existing || {}), ...(incoming || {}) };
-  const id = merged.id;
-  const exFreq = normalizeRealtimeFreq(existing?.installment_frequency);
-  const incFreq = normalizeRealtimeFreq(incoming?.installment_frequency);
-  let storedFreq: 'Semanal' | 'Quinzenal' | 'Mensal' | null = null;
-  let explicitMensal = false;
-  let storedInstCount = 0;
-  let explicitSingleInst = false;
-  try {
-    if (id) {
-      storedFreq = normalizeRealtimeFreq(localStorage.getItem(`inst_freq_${id}`));
-      explicitMensal = localStorage.getItem(`inst_freq_explicit_${id}`) === 'Mensal';
-      storedInstCount = Math.round(Number(localStorage.getItem(`inst_count_${id}`) || 0));
-      explicitSingleInst = localStorage.getItem(`inst_count_explicit_${id}`) === '1';
-    }
-  } catch (e) {}
-
-  if (!explicitMensal) {
-    if (exFreq === 'Semanal' || exFreq === 'Quinzenal') {
-      if (!incFreq || incFreq === 'Mensal') {
-        merged.installment_frequency = exFreq;
-      }
-    } else if (storedFreq === 'Semanal' || storedFreq === 'Quinzenal') {
-      if (!incFreq || incFreq === 'Mensal') {
-        merged.installment_frequency = storedFreq;
-      }
-    }
+function invalidateAllAppQueries(queryClient: QueryClient) {
+  const keys = [
+    'sales',
+    'public_sales',
+    'clients',
+    'pendingRemote',
+    'iphones',
+    'consoles',
+    'suppliers',
+    'prices',
+    'products',
+    'product_units',
+    'purchases',
+    'fiscal_documents',
+    'fiscal_configs',
+    'gifts',
+    'gift_purchases',
+    'gift_dispatches',
+    'accessory_sales',
+    'product_photos',
+    'notes',
+    'systemUsers',
+    'warranty_history'
+  ];
+  for (const key of keys) {
+    queryClient.invalidateQueries({ queryKey: [key] });
   }
-
-  const exInst = Math.round(Number(existing?.installments || 0));
-  const incInst = Math.round(Number(incoming?.installments || 0));
-  if (!explicitSingleInst) {
-    if (incInst > 1) {
-      merged.installments = incInst;
-    } else if (exInst > 1) {
-      merged.installments = exInst;
-    } else if (storedInstCount > 1) {
-      merged.installments = storedInstCount;
-    }
-  }
-
-  if (!merged.first_installment_date && existing?.first_installment_date) {
-    merged.first_installment_date = existing.first_installment_date;
-  }
-  return merged;
 }
 
-function updateLocalFallbackCache(table: string, eventType: string, newRecord: any, oldRecord: any) {
-  try {
-    const key = `db_fallback_${table}`;
-    const raw = localStorage.getItem(key);
-    let items: any[] = raw ? JSON.parse(raw) : [];
-
-    if (eventType === 'INSERT') {
-      if (newRecord && newRecord.id) {
-        const index = items.findIndex((i: any) => i.id === newRecord.id);
-        if (index >= 0) {
-          items[index] = table === 'sales'
-            ? mergeSaleRecordPreservingFrequency(items[index], newRecord)
-            : { ...items[index], ...newRecord };
-        } else {
-          items.unshift(table === 'sales' ? mergeSaleRecordPreservingFrequency(null, newRecord) : newRecord);
+function emitRealtimeStatus(connected: boolean, extra: Record<string, any> = {}) {
+  const changed = isConnected !== connected;
+  isConnected = connected;
+  if (typeof window !== 'undefined' && (changed || extra.forceEmit)) {
+    window.dispatchEvent(
+      new CustomEvent('supabase_realtime_status', {
+        detail: {
+          connected,
+          engine: 'cloudflare-d1',
+          timestamp: Date.now(),
+          ...extra
         }
-      }
-    } else if (eventType === 'UPDATE') {
-      if (newRecord && newRecord.id) {
-        const index = items.findIndex((i: any) => i.id === newRecord.id);
-        if (index >= 0) {
-          items[index] = table === 'sales'
-            ? mergeSaleRecordPreservingFrequency(items[index], newRecord)
-            : { ...items[index], ...newRecord };
-        } else {
-          items.unshift(table === 'sales' ? mergeSaleRecordPreservingFrequency(null, newRecord) : newRecord);
-        }
-      }
-    } else if (eventType === 'DELETE') {
-      const targetId = oldRecord?.id || newRecord?.id;
-      if (targetId) {
-        items = items.filter((i: any) => i.id !== targetId);
-      }
-    }
-
-    localStorage.setItem(key, JSON.stringify(items));
-  } catch (err) {
-    // Silenced
+      })
+    );
   }
 }
 
 /**
- * Initializes Supabase Real-time postgres_changes subscription with automatic resilient reconnection.
+ * Initializes real-time synchronization backed by Cloudflare Pages Functions + D1 SQLite (`godshop-db`)
+ * and BroadcastChannel for instant local cross-tab updates.
  */
 export function initRealtimeSync(queryClient: QueryClient) {
   if (typeof window === 'undefined') return () => {};
 
+  let destroyed = false;
+
   // Listen to BroadcastChannel for multi-tab sync
   if (broadcastChannel) {
     broadcastChannel.onmessage = (event) => {
-      // Only process broadcast events from DIFFERENT tabs to avoid self-triggering invalidation loops
       if (event.data && event.data.type === 'LOCAL_DATA_CHANGED' && event.data.senderId !== TAB_ID) {
         if (event.data.table) {
           queryClient.invalidateQueries({ queryKey: [event.data.table] });
         } else {
-          queryClient.invalidateQueries();
+          invalidateAllAppQueries(queryClient);
         }
       }
     };
   }
 
-  // If Supabase is not configured, multi-tab sync via BroadcastChannel is active
-  if (!isSupabaseConfigured()) {
-    return () => {};
-  }
+  const scheduleNextPoll = (delayMs?: number) => {
+    if (destroyed) return;
+    if (pollTimeout) clearTimeout(pollTimeout);
+    const computedDelay =
+      delayMs ??
+      (consecutiveFailures === 0
+        ? NORMAL_POLL_INTERVAL
+        : Math.min(NORMAL_POLL_INTERVAL * Math.pow(1.75, consecutiveFailures), MAX_BACKOFF_INTERVAL));
+    pollTimeout = setTimeout(() => {
+      runCloudSyncPoll(false);
+    }, computedDelay);
+  };
 
-  const connectChannel = () => {
-    if (!isSupabaseConfigured()) return;
-
-    if (realtimeChannel) {
-      try {
-        supabase.removeChannel(realtimeChannel);
-      } catch (e) {}
-      realtimeChannel = null;
+  const runCloudSyncPoll = async (forcePullOnFirstOrChange = false) => {
+    if (destroyed || isPollingInFlight) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      consecutiveFailures++;
+      emitRealtimeStatus(false, { reason: 'offline' });
+      scheduleNextPoll();
+      return;
     }
 
-    realtimeChannel = supabase
-      .channel('godshop_realtime_sync_all')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public' },
-        (payload) => {
-          const table = payload.table;
-          const eventType = payload.eventType;
-          const newRecord = payload.new;
-          const oldRecord = payload.old;
+    isPollingInFlight = true;
+    try {
+      const { db, getCloudApiUrl, markCloudApiStatus } = await import('./db');
+      const statsUrl = getCloudApiUrl('/api/cloud-db/stats');
+      const currentBase = getCloudApiUrl('');
+      if (lastKnownHealthUrl && lastKnownHealthUrl !== currentBase) {
+        lastStatsSignature = null;
+      }
+      lastKnownHealthUrl = currentBase;
 
-          // Update local fallback cache immediately
-          updateLocalFallbackCache(table, eventType, newRecord, oldRecord);
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tId = ctrl ? setTimeout(() => ctrl.abort(), 4500) : null;
 
-          // Targeted cache invalidation based on table
-          switch (table) {
-            case 'sales':
-            case 'public_sales':
-              queryClient.invalidateQueries({ queryKey: ['sales'] });
-              queryClient.invalidateQueries({ queryKey: ['public_sales'] });
-              break;
+      const res = await fetch(statsUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        ...(ctrl ? { signal: ctrl.signal } : {})
+      });
+      if (tId) clearTimeout(tId);
 
-            case 'clients':
-            case 'public_clients':
-              queryClient.invalidateQueries({ queryKey: ['clients'] });
-              queryClient.invalidateQueries({ queryKey: ['pendingRemote'] });
-              break;
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        consecutiveFailures++;
+        markCloudApiStatus(false);
+        emitRealtimeStatus(false, { status: res.status });
+        return;
+      }
 
-            case 'iphones':
-              queryClient.invalidateQueries({ queryKey: ['iphones'] });
-              break;
+      const json = await res.json();
+      const stats = json?.stats;
+      if (!stats) {
+        consecutiveFailures++;
+        emitRealtimeStatus(false, { reason: 'invalid_stats' });
+        return;
+      }
 
-            case 'consoles':
-              queryClient.invalidateQueries({ queryKey: ['consoles'] });
-              break;
+      consecutiveFailures = 0;
+      markCloudApiStatus(true);
+      emitRealtimeStatus(true, { url: currentBase, updatedAt: stats.updated_at, forceEmit: lastStatsSignature === null });
 
-            case 'suppliers':
-              queryClient.invalidateQueries({ queryKey: ['suppliers'] });
-              break;
+      const nextSignature = buildStatsSignature(stats);
+      const isInitialPoll = lastStatsSignature === null;
+      const remoteChanged = !isInitialPoll && nextSignature !== lastStatsSignature;
+      lastStatsSignature = nextSignature;
 
-            case 'prices':
-              queryClient.invalidateQueries({ queryKey: ['prices'] });
-              break;
-
-            case 'users':
-            case 'public_users':
-              queryClient.invalidateQueries({ queryKey: ['systemUsers'] });
-              break;
-
-            default:
-              queryClient.invalidateQueries({ queryKey: [table] });
-              break;
-          }
-
-          // Broadcast to other local browser tabs
-          broadcastLocalChange(table);
-
-          // Notify app components
+      if (isInitialPoll || remoteChanged || forcePullOnFirstOrChange) {
+        const pullRes = await db.pullFromCloud(true);
+        if (pullRes?.success && pullRes.hasChanged && !destroyed) {
+          invalidateAllAppQueries(queryClient);
+          broadcastLocalChange();
           window.dispatchEvent(
             new CustomEvent('supabase_realtime_change', {
-              detail: { table, eventType, newRecord, oldRecord }
+              detail: { table: 'all', eventType: 'SYNC', source: 'cloudflare-d1', stats }
             })
           );
         }
-      )
-      .subscribe((status, err) => {
-        if (status === 'SUBSCRIBED') {
-          isConnected = true;
-          reconnectAttempts = 0;
-          window.dispatchEvent(
-            new CustomEvent('supabase_realtime_status', { detail: { connected: true } })
-          );
-        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          isConnected = false;
-          window.dispatchEvent(
-            new CustomEvent('supabase_realtime_status', { detail: { connected: false, error: err } })
-          );
-
-          // Automatic resilient reconnect with backoff
-          if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS && isSupabaseConfigured() && navigator.onLine) {
-            const delay = Math.min(INITIAL_RECONNECT_DELAY * Math.pow(1.5, reconnectAttempts), 30000);
-            reconnectAttempts++;
-            if (reconnectTimeout) clearTimeout(reconnectTimeout);
-            reconnectTimeout = setTimeout(() => {
-              connectChannel();
-            }, delay);
-          }
-        }
-      });
-  };
-
-  connectChannel();
-
-  // Handle reconnect only when coming back online or recovering a disconnected socket
-  let lastReconnectRefresh = Date.now();
-  const handleOnline = () => {
-    const now = Date.now();
-    if (now - lastReconnectRefresh > 15000) {
-      lastReconnectRefresh = now;
-      queryClient.invalidateQueries();
-    }
-    if (!isConnected && isSupabaseConfigured()) {
-      reconnectAttempts = 0;
-      if (reconnectTimeout) clearTimeout(reconnectTimeout);
-      connectChannel();
-    }
-  };
-
-  const handleFocus = () => {
-    if (!isConnected && isSupabaseConfigured() && navigator.onLine) {
-      const now = Date.now();
-      if (now - lastReconnectRefresh > 30000) {
-        lastReconnectRefresh = now;
-        reconnectAttempts = 0;
-        if (reconnectTimeout) clearTimeout(reconnectTimeout);
-        connectChannel();
       }
+    } catch (err: any) {
+      consecutiveFailures++;
+      emitRealtimeStatus(false, { error: err?.message || 'network_error' });
+    } finally {
+      isPollingInFlight = false;
+      scheduleNextPoll();
     }
   };
 
-  window.addEventListener('online', handleOnline);
-  window.addEventListener('focus', handleFocus);
+  const handleImmediateWake = () => {
+    consecutiveFailures = 0;
+    if (pollTimeout) clearTimeout(pollTimeout);
+    runCloudSyncPoll(false);
+  };
+
+  const handleVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      handleImmediateWake();
+    }
+  };
+
+  const handleConfigUpdated = () => {
+    lastStatsSignature = null;
+    consecutiveFailures = 0;
+    if (pollTimeout) clearTimeout(pollTimeout);
+    runCloudSyncPoll(true);
+  };
+
+  const handleCloudSyncCompleted = async () => {
+    try {
+      const { getCloudApiUrl } = await import('./db');
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tId = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+      const res = await fetch(getCloudApiUrl('/api/cloud-db/stats'), {
+        method: 'GET',
+        cache: 'no-store',
+        ...(ctrl ? { signal: ctrl.signal } : {})
+      });
+      if (tId) clearTimeout(tId);
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const json = await res.json();
+        if (json?.stats) {
+          lastStatsSignature = buildStatsSignature(json.stats);
+          emitRealtimeStatus(true, { url: getCloudApiUrl('') });
+        }
+      }
+    } catch {
+      // Ignored
+    }
+  };
+
+  const handleManualSyncRequest = () => {
+    handleImmediateWake();
+  };
+
+  // Start initial D1 real-time connection check & sync immediately
+  runCloudSyncPoll(true);
+
+  window.addEventListener('online', handleImmediateWake);
+  window.addEventListener('focus', handleImmediateWake);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('cloud_config_updated', handleConfigUpdated);
+  window.addEventListener('cloud_sync_completed', handleCloudSyncCompleted);
+  window.addEventListener('godshop_trigger_realtime_sync', handleManualSyncRequest);
 
   return () => {
-    if (reconnectTimeout) clearTimeout(reconnectTimeout);
-    if (realtimeChannel) {
-      try {
-        supabase.removeChannel(realtimeChannel);
-      } catch (e) {}
-      realtimeChannel = null;
-    }
-    window.removeEventListener('online', handleOnline);
-    window.removeEventListener('focus', handleFocus);
+    destroyed = true;
+    if (pollTimeout) clearTimeout(pollTimeout);
+    window.removeEventListener('online', handleImmediateWake);
+    window.removeEventListener('focus', handleImmediateWake);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    window.removeEventListener('cloud_config_updated', handleConfigUpdated);
+    window.removeEventListener('cloud_sync_completed', handleCloudSyncCompleted);
+    window.removeEventListener('godshop_trigger_realtime_sync', handleManualSyncRequest);
   };
+}
+
+/**
+ * Triggers an immediate Cloudflare D1 real-time poll from anywhere in the app.
+ */
+export function triggerRealtimeSyncNow() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('godshop_trigger_realtime_sync'));
+  }
 }
 
 /**
@@ -322,4 +305,3 @@ export function initRealtimeSync(queryClient: QueryClient) {
 export function getRealtimeStatus(): boolean {
   return isConnected;
 }
-

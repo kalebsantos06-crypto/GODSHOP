@@ -1,9 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Wifi, WifiOff, RefreshCw, CheckCircle2, AlertTriangle, Cloud, CloudOff, Database, ShieldCheck, Activity, X } from 'lucide-react';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { getPendingQueueLength, replaySyncQueue } from '../services/syncQueue';
-import { getRealtimeStatus } from '../services/realtime';
-import { db } from '../services/db';
+import { getRealtimeStatus, triggerRealtimeSyncNow } from '../services/realtime';
+import { db, checkD1CloudHealth, getCloudApiUrl } from '../services/db';
 
 interface SyncDiagnosticModalProps {
   isOpen: boolean;
@@ -12,7 +11,8 @@ interface SyncDiagnosticModalProps {
 
 export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen, onClose }) => {
   const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
-  const [isSupaReachable, setIsSupaReachable] = useState<boolean | null>(null);
+  const [isD1Reachable, setIsD1Reachable] = useState<boolean | null>(null);
+  const [d1Meta, setD1Meta] = useState<{ engine?: string; database?: string; latencyMs?: number; error?: string; url?: string }>({});
   const [realtimeActive, setRealtimeActive] = useState<boolean>(getRealtimeStatus());
   const [pendingCount, setPendingCount] = useState<number>(getPendingQueueLength());
   const [lastSyncTs, setLastSyncTs] = useState<string | null>(null);
@@ -20,7 +20,7 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
   const [isTesting, setIsTesting] = useState(false);
 
   const refreshMetrics = async () => {
-    setIsOnline(navigator.onLine);
+    setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
     setRealtimeActive(getRealtimeStatus());
     setPendingCount(getPendingQueueLength());
 
@@ -30,33 +30,33 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
     try {
       const rawConflicts = localStorage.getItem('godshop_sync_conflicts');
       setConflicts(rawConflicts ? JSON.parse(rawConflicts) : []);
-    } catch (e) {
+    } catch {
       setConflicts([]);
     }
 
-    if (isSupabaseConfigured()) {
-      try {
-        const { error } = await supabase.from('sales').select('id').limit(1);
-        setIsSupaReachable(!error);
-      } catch (e) {
-        setIsSupaReachable(false);
-      }
-    } else {
-      setIsSupaReachable(false);
-    }
+    const health = await checkD1CloudHealth();
+    setIsD1Reachable(health.ok);
+    setD1Meta({
+      engine: health.engine,
+      database: health.database,
+      latencyMs: health.latencyMs,
+      error: health.error,
+      url: health.url
+    });
   };
 
   useEffect(() => {
     if (!isOpen) return;
 
     refreshMetrics();
-    const interval = setInterval(refreshMetrics, 3000);
+    const interval = setInterval(refreshMetrics, 4000);
 
     const handleOnline = () => refreshMetrics();
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOnline);
     window.addEventListener('godshop_sync_queue_updated', handleOnline);
     window.addEventListener('supabase_realtime_status', handleOnline);
+    window.addEventListener('cloud_sync_completed', handleOnline);
 
     return () => {
       clearInterval(interval);
@@ -64,6 +64,7 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
       window.removeEventListener('offline', handleOnline);
       window.removeEventListener('godshop_sync_queue_updated', handleOnline);
       window.removeEventListener('supabase_realtime_status', handleOnline);
+      window.removeEventListener('cloud_sync_completed', handleOnline);
     };
   }, [isOpen]);
 
@@ -73,8 +74,9 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
     setIsTesting(true);
     try {
       await replaySyncQueue();
-      await db.pullFromCloud();
-      await db.pushToCloud();
+      await db.pushToCloud(true);
+      await db.pullFromCloud(true);
+      triggerRealtimeSyncNow();
       await refreshMetrics();
     } catch (e) {
       console.warn('[Diagnostic] Sync error:', e);
@@ -82,6 +84,8 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
       setIsTesting(false);
     }
   };
+
+  const activeCloudUrl = d1Meta.url || getCloudApiUrl('');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
@@ -94,8 +98,8 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
               <Activity className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="font-bold text-lg text-white">Diagnóstico de Sincronização Universal</h3>
-              <p className="text-xs text-slate-400">Status em tempo real da conexão entre Web, APK Android e EXE Windows</p>
+              <h3 className="font-bold text-lg text-white">Diagnóstico Nuvem Cloudflare D1</h3>
+              <p className="text-xs text-slate-400">Conexão em tempo real entre Web (Cloudflare Pages), APK Android e EXE Windows</p>
             </div>
           </div>
           <button
@@ -128,33 +132,39 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
               </div>
             </div>
 
-            {/* Supabase API Status */}
+            {/* Cloudflare D1 API Status */}
             <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-400">Banco Supabase Central</span>
-                {isSupaReachable ? (
+                <span className="text-xs font-semibold text-slate-400">Banco Cloudflare D1</span>
+                {isD1Reachable ? (
                   <Cloud className="h-4 w-4 text-emerald-400" />
                 ) : (
                   <CloudOff className="h-4 w-4 text-amber-400" />
                 )}
               </div>
               <div className="mt-2 flex items-center gap-2">
-                <div className={`h-2.5 w-2.5 rounded-full ${isSupaReachable ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                <div className={`h-2.5 w-2.5 rounded-full ${isD1Reachable ? 'bg-emerald-500' : 'bg-amber-500'}`} />
                 <span className="font-bold text-sm">
-                  {isSupaReachable === null ? 'Verificando...' : isSupaReachable ? 'Conectado' : 'Indisponível / Mod local'}
+                  {isD1Reachable === null
+                    ? 'Verificando...'
+                    : isD1Reachable
+                    ? `Conectado (${d1Meta.latencyMs ?? 0}ms)`
+                    : 'Indisponível / Modo local'}
                 </span>
               </div>
             </div>
 
-            {/* Realtime WebSocket */}
+            {/* Realtime D1 Sync */}
             <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-400">Realtime WebSocket</span>
+                <span className="text-xs font-semibold text-slate-400">Tempo Real (Nuvem)</span>
                 <Database className="h-4 w-4 text-blue-400" />
               </div>
               <div className="mt-2 flex items-center gap-2">
-                <div className={`h-2.5 w-2.5 rounded-full ${realtimeActive ? 'bg-emerald-500 animate-pulse' : 'bg-slate-500'}`} />
-                <span className="font-bold text-sm">{realtimeActive ? 'Inscrito (Ativo)' : 'Reconectando...'}</span>
+                <div className={`h-2.5 w-2.5 rounded-full ${realtimeActive || isD1Reachable ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
+                <span className="font-bold text-sm">
+                  {realtimeActive || isD1Reachable ? 'Ativo (D1 Live Sync ⚡)' : 'Reconectando...'}
+                </span>
               </div>
             </div>
 
@@ -173,8 +183,20 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
 
           </div>
 
-          {/* Sync Timestamp & Security */}
+          {/* Sync Timestamp & Endpoint Info */}
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2 text-xs">
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-slate-400">Servidor Cloudflare Conectado:</span>
+              <span className="font-mono text-sky-400 font-semibold truncate max-w-[260px]" title={activeCloudUrl}>
+                {activeCloudUrl}
+              </span>
+            </div>
+            <div className="flex justify-between items-center">
+              <span className="text-slate-400">Banco / Engine:</span>
+              <span className="font-mono text-emerald-400 font-semibold">
+                {d1Meta.database || 'godshop-db'} • {d1Meta.engine || 'cloudflare-d1-sqlite'}
+              </span>
+            </div>
             <div className="flex justify-between items-center">
               <span className="text-slate-400">Última Sincronização Confirmada:</span>
               <span className="font-mono text-slate-200 font-semibold">{lastSyncTs || 'Nunca'}</span>
@@ -182,7 +204,7 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
             <div className="flex justify-between items-center">
               <span className="text-slate-400">Armazenamento Local Primário:</span>
               <span className="font-semibold text-emerald-400 flex items-center gap-1">
-                <ShieldCheck className="h-3.5 w-3.5" /> IndexedDB + LocalStorage (Dual)
+                <ShieldCheck className="h-3.5 w-3.5" /> IndexedDB + LocalStorage (Offline-First)
               </span>
             </div>
           </div>
@@ -192,7 +214,7 @@ export const SyncDiagnosticModal: React.FC<SyncDiagnosticModalProps> = ({ isOpen
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2">Conflitos e Fusões Recentes Resolvidas</h4>
             {conflicts.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
-                Nenhum conflito ou divergência detectada. Mutações sincronizadas atomicamente.
+                Nenhum conflito ou divergência detectada. Mutações sincronizadas atomicamente com o D1.
               </div>
             ) : (
               <div className="space-y-2 max-h-40 overflow-y-auto">

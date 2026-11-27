@@ -1,13 +1,16 @@
-import React, { useState } from 'react';
-import { 
-  Sliders, RefreshCw, Database, Search, Plus, Sparkles, AlertTriangle, 
-  CheckCircle2, Cloud, Smartphone, Activity, Power, HardDrive, Cpu, ShieldCheck, Trash2
+import React, { useState, useEffect } from 'react';
+import {
+  Sliders, RefreshCw, Database, Search, Plus,
+  CheckCircle2, Cloud, HardDrive, Cpu, ShieldCheck, Trash2, Upload
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '../../lib/utils';
-import { isSupabaseConfigured, setCustomSupabaseCredentials, clearCustomSupabaseCredentials, supabase } from '../../lib/supabase';
 import { Capacitor } from '@capacitor/core';
 import { PlatformBridge } from '../../integrations/platform';
+import { db, checkD1CloudHealth, getCloudApiUrl, markCloudApiStatus } from '../../services/db';
+import { replaySyncQueue } from '../../services/syncQueue';
+import { triggerRealtimeSyncNow, getRealtimeStatus } from '../../services/realtime';
+import { setCustomAppDomain, getCustomAppDomain } from '../../utils/url';
 
 interface SystemTabProps {
   onFixDuplicates: () => Promise<void>;
@@ -33,61 +36,134 @@ export default function SystemTab({
   totalInventory
 }: SystemTabProps) {
   const [isFixing, setIsFixing] = useState(false);
-  const isSupaActive = isSupabaseConfigured();
   const isAndroidNative = Capacitor.isNativePlatform();
   const isWindowsExe = PlatformBridge.isWindows();
 
-  const [supaUrlInput, setSupaUrlInput] = useState(() => {
+  const [cloudUrlInput, setCloudUrlInput] = useState(() => {
     try {
-      return localStorage.getItem('custom_supabase_url') || '';
-    } catch { return ''; }
-  });
-  const [supaKeyInput, setSupaKeyInput] = useState(() => {
-    try {
-      return localStorage.getItem('custom_supabase_key') || '';
-    } catch { return ''; }
+      const saved = localStorage.getItem('custom_cloud_server_url') || getCustomAppDomain() || '';
+      if (saved) return saved;
+      if (typeof window !== 'undefined' && window.location.origin.startsWith('http')) {
+        return window.location.origin;
+      }
+      return 'https://godshop.pages.dev';
+    } catch {
+      return 'https://godshop.pages.dev';
+    }
   });
 
-  const handleSaveSupabase = (e: React.FormEvent) => {
+  const [isD1Connected, setIsD1Connected] = useState<boolean>(getRealtimeStatus());
+  const [d1Latency, setD1Latency] = useState<number | null>(null);
+  const [d1DatabaseName, setD1DatabaseName] = useState<string>('godshop-db');
+  const [isTestingCloud, setIsTestingCloud] = useState(false);
+  const [isSyncingNow, setIsSyncingNow] = useState(false);
+
+  const checkLiveCloudStatus = async () => {
+    const health = await checkD1CloudHealth();
+    setIsD1Connected(health.ok);
+    setD1Latency(health.latencyMs ?? null);
+    if (health.database) setD1DatabaseName(health.database);
+    return health;
+  };
+
+  useEffect(() => {
+    checkLiveCloudStatus();
+    const onStatus = (e: any) => {
+      if (e?.detail && typeof e.detail.connected === 'boolean') {
+        setIsD1Connected(e.detail.connected);
+      }
+    };
+    window.addEventListener('supabase_realtime_status', onStatus);
+    return () => window.removeEventListener('supabase_realtime_status', onStatus);
+  }, []);
+
+  const handleSaveCloudflare = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!supaUrlInput.trim() || !supaKeyInput.trim()) {
-      toast.error('Informe a URL e a Anon Key do seu projeto Supabase.');
+    const cleaned = cloudUrlInput.trim().replace(/\/+$/, '');
+    if (cleaned && !/^https?:\/\/.+/i.test(cleaned)) {
+      toast.error('Informe uma URL válida começando com https:// (ex: https://godshop.pages.dev).');
       return;
     }
-    setCustomSupabaseCredentials(supaUrlInput, supaKeyInput);
-    toast.success('Credenciais do Supabase salvas com sucesso! Recarregando...');
-    setTimeout(() => {
-      window.location.reload();
-    }, 1000);
-  };
 
-  const handleResetSupabase = () => {
-    if (confirm('Deseja remover as credenciais personalizadas e voltar ao padrão?')) {
-      clearCustomSupabaseCredentials();
-      setSupaUrlInput('');
-      setSupaKeyInput('');
-      toast.success('Configuração restaurada. Recarregando...');
-      setTimeout(() => {
-        window.location.reload();
-      }, 1000);
+    setIsTestingCloud(true);
+    try {
+      if (cleaned) {
+        localStorage.setItem('custom_cloud_server_url', cleaned);
+        setCustomAppDomain(cleaned);
+      } else {
+        localStorage.removeItem('custom_cloud_server_url');
+        setCustomAppDomain('');
+      }
+      markCloudApiStatus(true);
+
+      const health = await checkLiveCloudStatus();
+      window.dispatchEvent(new CustomEvent('cloud_config_updated'));
+
+      if (health.ok) {
+        await replaySyncQueue();
+        await db.pushToCloud(true);
+        await db.pullFromCloud(true);
+        triggerRealtimeSyncNow();
+        toast.success(`Conectado ao Cloudflare D1 (${health.database || 'godshop-db'}) em ${health.latencyMs ?? 0}ms! Sincronização em tempo real ativa.`);
+      } else {
+        toast.warning(`URL salva (${cleaned || getCloudApiUrl('')}), porém o endpoint D1 retornou: ${health.error || 'indisponível no momento'}.`);
+      }
+    } catch (err: any) {
+      toast.error('Erro ao conectar ao Cloudflare: ' + (err?.message || err));
+    } finally {
+      setIsTestingCloud(false);
     }
   };
 
-  const [isTestingSupa, setIsTestingSupa] = useState(false);
+  const handleResetCloudflare = async () => {
+    localStorage.removeItem('custom_cloud_server_url');
+    setCustomAppDomain('');
+    const fallbackUrl =
+      typeof window !== 'undefined' && window.location.origin.startsWith('http')
+        ? window.location.origin
+        : 'https://godshop.pages.dev';
+    setCloudUrlInput(fallbackUrl);
+    markCloudApiStatus(true);
+    window.dispatchEvent(new CustomEvent('cloud_config_updated'));
+    await checkLiveCloudStatus();
+    toast.success('Endereço restaurado para o servidor padrão!');
+  };
 
-  const handleTestSupabase = async () => {
-    setIsTestingSupa(true);
+  const handleTestCloudflare = async () => {
+    setIsTestingCloud(true);
     try {
-      const { data, error } = await supabase.from('clients').select('id', { count: 'exact', head: true });
-      if (error) {
-        toast.warning('Aviso de conexão com o Supabase: ' + error.message);
+      const health = await checkLiveCloudStatus();
+      if (health.ok) {
+        toast.success(
+          `Conexão com Cloudflare D1 (${health.database || 'godshop-db'}) ativa em ${health.latencyMs ?? 0}ms! Tempo real operando.`
+        );
       } else {
-        toast.success('Conexão com o Supabase testada com sucesso! O banco está respondendo perfeitamente.');
+        toast.warning(`Cloudflare D1 ainda não respondeu: ${health.error || 'Verifique o binding DB -> godshop-db no Cloudflare Pages.'}`);
       }
     } catch (e: any) {
-      toast.error('Erro ao conectar ao Supabase: ' + (e?.message || e));
+      toast.error('Erro ao testar conexão: ' + (e?.message || e));
     } finally {
-      setIsTestingSupa(false);
+      setIsTestingCloud(false);
+    }
+  };
+
+  const handleSyncEverythingNow = async () => {
+    setIsSyncingNow(true);
+    try {
+      await replaySyncQueue();
+      const pushRes = await db.pushToCloud(true);
+      const pullRes = await db.pullFromCloud(true);
+      triggerRealtimeSyncNow();
+      await checkLiveCloudStatus();
+      if (pushRes.success || pullRes.success) {
+        toast.success('Banco Cloudflare D1 sincronizado nos dois sentidos!');
+      } else {
+        toast.warning(pullRes.message || pushRes.message || 'Sincronizado apenas localmente.');
+      }
+    } catch (e: any) {
+      toast.error('Falha na sincronização: ' + (e?.message || e));
+    } finally {
+      setIsSyncingNow(false);
     }
   };
 
@@ -118,19 +194,19 @@ export default function SystemTab({
               <Sliders className="h-5 w-5" />
             </span>
             <h2 className="text-lg font-bold text-foreground">
-              Sistema, Diagnóstico & Manutenção
+              Sistema, Diagnóstico & Nuvem Cloudflare D1
             </h2>
           </div>
           <p className="text-xs text-muted-foreground max-w-2xl leading-relaxed">
-            Painel de controle técnico da GODSHOP. Monitore a integridade do banco de dados local e nuvem,
-            corrija duplicatas de cadastros e realize testes e diagnósticos do aplicativo.
+            Painel técnico da GODSHOP conectado ao banco SQLite Cloudflare D1 ({d1DatabaseName}). Monitore a sincronização em tempo real,
+            corrija duplicatas e execute diagnósticos completos.
           </p>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           <span className="px-3 py-1.5 rounded-full text-xs font-bold border flex items-center gap-1.5 bg-muted/40 border-border">
-            <span className={cn("h-2 w-2 rounded-full", isSupaActive ? "bg-emerald-400 animate-pulse" : "bg-amber-400")} />
-            {isSupaActive ? 'Nuvem Supabase Ativa' : 'Modo Offline / Local'}
+            <span className={cn("h-2 w-2 rounded-full", isD1Connected ? "bg-emerald-400 animate-pulse" : "bg-amber-400")} />
+            {isD1Connected ? 'Nuvem Cloudflare D1 Ativa ⚡' : 'Modo Offline / Local'}
           </span>
         </div>
       </div>
@@ -145,7 +221,7 @@ export default function SystemTab({
             {totalClients}
           </div>
           <span className="text-[11px] text-emerald-400 font-semibold block">
-            Sincronizados e ativos
+            {cloudStats?.clients !== undefined ? `${cloudStats.clients} na nuvem D1` : 'Sincronizados e ativos'}
           </span>
         </div>
 
@@ -157,7 +233,7 @@ export default function SystemTab({
             {totalSales}
           </div>
           <span className="text-[11px] text-blue-400 font-semibold block">
-            Contratos emitidos
+            {cloudStats?.sales !== undefined ? `${cloudStats.sales} na nuvem D1` : 'Contratos emitidos'}
           </span>
         </div>
 
@@ -181,7 +257,7 @@ export default function SystemTab({
             {isWindowsExe ? 'Windows (.exe)' : isAndroidNative ? 'Android (APK)' : 'Navegador Web / PWA'}
           </div>
           <span className="text-[11px] text-muted-foreground block">
-            {isWindowsExe ? 'Electron Desktop' : isAndroidNative ? 'Capacitor v8.5' : 'Web / PWA'}
+            {isWindowsExe ? 'Electron Desktop' : isAndroidNative ? 'Capacitor Mobile' : 'Cloudflare Pages'}
           </span>
         </div>
       </div>
@@ -287,67 +363,91 @@ export default function SystemTab({
         </div>
       </div>
 
-      {/* Supabase Live Connection Config Card */}
+      {/* Cloudflare Pages & D1 Live Connection Config Card */}
       <div className="bg-card border rounded-xl p-6 shadow-sm space-y-4">
-        <div className="border-b border-border/50 pb-3 flex items-center justify-between">
+        <div className="border-b border-border/50 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-bold text-foreground flex items-center gap-2">
-              <Cloud className="h-5 w-5 text-emerald-400" />
-              Conexão em Tempo Real com Supabase
+              <Cloud className="h-5 w-5 text-sky-400" />
+              Conexão em Tempo Real — Cloudflare Pages & Banco D1
             </h3>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Conecte seu próprio projeto Supabase para sincronização em tempo real entre todos os dispositivos e o executável.
+              Vincule seu app Web, APK Android e Executável diretamente ao banco SQLite D1 ({d1DatabaseName}) na Cloudflare em tempo real.
             </p>
           </div>
-          <span className={cn("px-2.5 py-1 rounded-full text-[10px] font-bold border", isSupaActive ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30" : "bg-amber-500/10 text-amber-400 border-amber-500/30")}>
-            {isSupaActive ? 'Conectado' : 'Não Configurado'}
+          <span className={cn(
+            "px-2.5 py-1 rounded-full text-[10px] font-bold border self-start sm:self-center",
+            isD1Connected
+              ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
+              : "bg-amber-500/10 text-amber-400 border-amber-500/30"
+          )}>
+            {isD1Connected ? `Conectado ao D1${d1Latency !== null ? ` (${d1Latency}ms)` : ''}` : 'Verificando / Local'}
           </span>
         </div>
 
-        <form onSubmit={handleSaveSupabase} className="space-y-4">
+        <form onSubmit={handleSaveCloudflare} className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="space-y-1.5">
-              <label className="text-xs font-bold text-foreground block">Supabase Project URL</label>
+              <label className="text-xs font-bold text-foreground block">
+                URL do Servidor Cloudflare Pages
+              </label>
               <input
                 type="text"
-                placeholder="https://seu-projeto.supabase.co"
-                value={supaUrlInput}
-                onChange={(e) => setSupaUrlInput(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl border bg-background text-foreground text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                placeholder="https://godshop.pages.dev"
+                value={cloudUrlInput}
+                onChange={(e) => setCloudUrlInput(e.target.value)}
+                className="w-full px-3.5 py-2 rounded-xl border bg-background text-foreground text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
               />
+              <p className="text-[10px] text-muted-foreground">
+                Endereço padrão do projeto no Cloudflare Pages para sincronização automática entre dispositivos e links públicos.
+              </p>
             </div>
             <div className="space-y-1.5">
-              <label className="text-xs font-bold text-foreground block">Supabase Anon / Public Key</label>
-              <input
-                type="password"
-                placeholder="eyJhbGciOiJIUzI1NiIsIn..."
-                value={supaKeyInput}
-                onChange={(e) => setSupaKeyInput(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl border bg-background text-foreground text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              />
+              <label className="text-xs font-bold text-foreground block">
+                Binding / Banco SQLite Cloudflare D1
+              </label>
+              <div className="w-full px-3.5 py-2 rounded-xl border bg-muted/30 text-foreground text-xs font-mono flex items-center justify-between">
+                <span>DB → {d1DatabaseName}</span>
+                <span className={cn("text-[10px] font-bold", isD1Connected ? "text-emerald-400" : "text-amber-400")}>
+                  {isD1Connected ? 'ONLINE ⚡' : 'STANDBY'}
+                </span>
+              </div>
+              <p className="text-[10px] text-muted-foreground">
+                Rota ativa: <span className="font-mono text-sky-400">{getCloudApiUrl('/api/cloud-db')}</span>
+              </p>
             </div>
           </div>
 
           <div className="flex flex-wrap gap-2 pt-2">
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition cursor-pointer shadow flex items-center gap-1.5"
+              disabled={isTestingCloud}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition cursor-pointer shadow flex items-center gap-1.5 disabled:opacity-50"
             >
               <Cloud className="h-4 w-4" />
-              Salvar e Conectar Supabase
+              Salvar e Conectar Cloudflare
             </button>
             <button
               type="button"
-              disabled={isTestingSupa}
-              onClick={handleTestSupabase}
+              disabled={isTestingCloud}
+              onClick={handleTestCloudflare}
+              className="px-4 py-2 rounded-xl border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 font-bold text-xs transition cursor-pointer flex items-center gap-1.5"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", isTestingCloud && "animate-spin")} />
+              Testar Conexão D1 Agora
+            </button>
+            <button
+              type="button"
+              disabled={isSyncingNow}
+              onClick={handleSyncEverythingNow}
               className="px-4 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 font-bold text-xs transition cursor-pointer flex items-center gap-1.5"
             >
-              <RefreshCw className={cn("h-3.5 w-3.5", isTestingSupa && "animate-spin")} />
-              Testar Conexão Agora
+              <Upload className={cn("h-3.5 w-3.5", isSyncingNow && "animate-bounce")} />
+              {isSyncingNow ? 'Sincronizando...' : 'Sincronizar Tudo Agora'}
             </button>
             <button
               type="button"
-              onClick={handleResetSupabase}
+              onClick={handleResetCloudflare}
               className="px-4 py-2 rounded-xl border bg-muted hover:bg-muted/80 text-foreground font-bold text-xs transition cursor-pointer"
             >
               Restaurar Padrão
@@ -355,7 +455,6 @@ export default function SystemTab({
           </div>
         </form>
       </div>
-
 
       {/* Diagnostics and Cache Card */}
       <div className="grid gap-6 md:grid-cols-2">
@@ -372,7 +471,7 @@ export default function SystemTab({
             <div className="space-y-2 text-xs bg-muted/20 p-3.5 rounded-xl border border-border/50">
               <div className="flex justify-between items-center">
                 <span className="text-muted-foreground">Plataforma:</span>
-                <span className="font-mono font-bold text-foreground">{isAndroidNative ? 'Android Nativo' : 'Web Browser'}</span>
+                <span className="font-mono font-bold text-foreground">{isAndroidNative ? 'Android Nativo' : isWindowsExe ? 'Windows Desktop' : 'Web Browser'}</span>
               </div>
               <div className="flex justify-between items-center">
                 <span className="text-muted-foreground">Framework:</span>
@@ -380,7 +479,7 @@ export default function SystemTab({
               </div>
               <div className="flex justify-between items-center">
                 <span className="text-muted-foreground">Engine de Dados:</span>
-                <span className="font-mono font-bold text-foreground">Dexie / IndexedDB + Supabase</span>
+                <span className="font-mono font-bold text-foreground">IndexedDB + Cloudflare D1 SQLite</span>
               </div>
               <div className="flex justify-between items-center">
                 <span className="text-muted-foreground">Storage Local:</span>
@@ -406,20 +505,20 @@ export default function SystemTab({
               Segurança e Integridade dos Dados
             </h3>
             <p className="text-xs text-muted-foreground mb-4">
-              Seus dados são salvos com persistência local garantida no aparelho e com redundância opcional em nuvem Supabase.
+              Seus dados são salvos com persistência local garantida no aparelho e sincronizados em tempo real com o banco Cloudflare D1.
             </p>
 
             <div className="space-y-2 text-xs bg-muted/20 p-3.5 rounded-xl border border-border/50">
               <div className="flex items-start gap-2">
                 <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
                 <span>
-                  <strong>Backup Offline:</strong> O sistema continua funcionando 100% mesmo se a internet cair.
+                  <strong>Backup Offline:</strong> O sistema continua funcionando 100% mesmo se a internet cair e reenvia tudo ao reconectar.
                 </span>
               </div>
               <div className="flex items-start gap-2">
                 <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
                 <span>
-                  <strong>Integridade Cadastral:</strong> Clientes e vendas são validados antes da gravação.
+                  <strong>Integridade Cadastral:</strong> Clientes, parcelas e vendas são mesclados de forma atômica no D1 SQLite.
                 </span>
               </div>
             </div>
@@ -427,13 +526,12 @@ export default function SystemTab({
 
           <button
             type="button"
-            onClick={() => {
-              toast.success('Diagnóstico concluído: Todos os serviços estão operando normalmente!');
-            }}
-            className="w-full bg-emerald-600 hover:bg-emerald-500 text-white py-2 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 cursor-pointer shadow"
+            onClick={handleTestCloudflare}
+            disabled={isTestingCloud}
+            className="w-full bg-emerald-600 hover:bg-emerald-500 text-white py-2 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 cursor-pointer shadow disabled:opacity-50"
           >
             <CheckCircle2 className="h-4 w-4" />
-            Executar Diagnóstico do Sistema
+            {isTestingCloud ? 'Verificando D1...' : 'Executar Diagnóstico do Sistema'}
           </button>
         </div>
       </div>

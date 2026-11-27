@@ -1,3 +1,11 @@
+if (typeof window !== 'undefined') {
+  (window as any).__GODSHOP_BOOTED__ = true;
+  try {
+    sessionStorage.removeItem('godshop_boot_retry');
+    sessionStorage.removeItem('godshop_chunk_reload_at');
+  } catch (e) {}
+}
+
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
@@ -142,11 +150,10 @@ if (typeof window !== 'undefined') {
 
 if (typeof window !== 'undefined') {
   (window as any).__GODSHOP_BOOTED__ = true;
-  setTimeout(() => {
-    try {
-      sessionStorage.removeItem('godshop_boot_retry');
-    } catch {}
-  }, 4000);
+  try {
+    sessionStorage.removeItem('godshop_boot_retry');
+    sessionStorage.removeItem('godshop_chunk_reload_at');
+  } catch {}
 }
 
 createRoot(document.getElementById('root')!).render(

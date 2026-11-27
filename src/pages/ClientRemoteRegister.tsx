@@ -195,9 +195,10 @@ export default function ClientRemoteRegister() {
         }
       } catch (err) {
         console.error("Token validation error:", err);
-        if (refId) {
-          setMerchantId(refId);
-          fetchMerchantSettings(refId);
+        if (refId || (activeToken && activeToken.startsWith('link-'))) {
+          const fallbackMerchant = refId || 'df9c4051-e407-4fe4-8978-a6b9e6140ed9';
+          setMerchantId(fallbackMerchant);
+          fetchMerchantSettings(fallbackMerchant);
         } else {
           setIsTokenInvalid(true);
           setTokenErrorMsg('Erro de conexão ao validar o link de cadastro.');

@@ -222,11 +222,18 @@ function sanitizeSafeImageDataUrl(val: unknown): string {
 }
 
 async function loadAllCloudDb(db: D1Database) {
+  let latestUpdatedAt = '';
+  const trackTimestamp = (ts?: string | null) => {
+    if (ts && typeof ts === 'string' && ts > latestUpdatedAt) {
+      latestUpdatedAt = ts;
+    }
+  };
+
   const result: Record<string, any> = {
     deleted_ids: {} as Record<string, string[]>,
     custom_payments: {},
     store_settings: {},
-    updated_at: new Date().toISOString(),
+    updated_at: '1970-01-01T00:00:00.000Z',
   };
 
   for (const table of ALL_CLOUD_TABLES) {
@@ -235,10 +242,11 @@ async function loadAllCloudDb(db: D1Database) {
   }
 
   const rowsRes = await db
-    .prepare(`SELECT table_name, id, data, deleted FROM cloud_records`)
-    .all<{ table_name: string; id: string; data: string; deleted: number }>();
+    .prepare(`SELECT table_name, id, data, updated_at, deleted FROM cloud_records`)
+    .all<{ table_name: string; id: string; data: string; updated_at: string; deleted: number }>();
 
   for (const row of rowsRes.results || []) {
+    trackTimestamp(row.updated_at);
     if (row.deleted) {
       if (!Array.isArray(result.deleted_ids[row.table_name])) {
         result.deleted_ids[row.table_name] = [];
@@ -256,15 +264,20 @@ async function loadAllCloudDb(db: D1Database) {
   }
 
   const settingsRes = await db
-    .prepare(`SELECT key, value FROM store_settings`)
-    .all<{ key: string; value: string }>();
+    .prepare(`SELECT key, value, updated_at FROM store_settings`)
+    .all<{ key: string; value: string; updated_at: string }>();
 
   for (const row of settingsRes.results || []) {
+    trackTimestamp(row.updated_at);
     if (row.key === '__custom_payments__') {
       result.custom_payments = parseJsonSafe(row.value, {});
     } else if (row.key === '__store_settings__') {
       result.store_settings = parseJsonSafe(row.value, {});
     }
+  }
+
+  if (latestUpdatedAt) {
+    result.updated_at = latestUpdatedAt;
   }
 
   return result;
@@ -1004,29 +1017,71 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     // --- PUBLIC TOKENS & REMOTE CLIENT REGISTRATION ---
     if (path === '/api/tokens/generate' && method === 'POST') {
       const body = await safeJsonBody(request);
-      if (!body.userId) return jsonResponse(request, { error: 'userId é obrigatório' }, 400);
-      const token = `link-${Date.now()}-${generateRandomHex(6)}`;
+      const userId = String(body.userId || 'df9c4051-e407-4fe4-8978-a6b9e6140ed9');
+      const token = String(body.token || `link-${Date.now()}-${generateRandomHex(6)}`).trim();
       const now = new Date().toISOString();
-      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const expiresAt = String(body.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString());
       await db
         .prepare(
-          `INSERT INTO public_tokens (token, user_id, used, expires_at, created_at) VALUES (?, ?, 0, ?, ?)`
+          `INSERT INTO public_tokens (token, user_id, used, expires_at, created_at)
+           VALUES (?, ?, 0, ?, ?)
+           ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, expires_at = excluded.expires_at`
         )
-        .bind(token, String(body.userId), expiresAt, now)
+        .bind(token, userId, expiresAt, now)
         .run();
-      return jsonResponse(request, { token, userId: body.userId, used: false, expiresAt, createdAt: now });
+      return jsonResponse(request, { token, userId, used: false, expiresAt, createdAt: now });
     }
 
     if (path === '/api/tokens/validate' && method === 'GET') {
-      const token = url.searchParams.get('token');
-      if (!token) return jsonResponse(request, { valid: false, error: 'Token é obrigatório' }, 400);
-      const row = await db.prepare(`SELECT * FROM public_tokens WHERE token = ?`).bind(token).first<any>();
-      if (!row) return jsonResponse(request, { valid: false, error: 'Este link é inválido.' });
-      if (row.used) return jsonResponse(request, { valid: false, error: 'Este link já foi utilizado.' });
-      if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
-        return jsonResponse(request, { valid: false, error: 'Este link expirou.' });
+      const token = (url.searchParams.get('token') || '').trim();
+      const ref = (url.searchParams.get('ref') || '').trim();
+      if (!token && !ref) {
+        return jsonResponse(request, { valid: false, error: 'Token é obrigatório' }, 400);
       }
-      return jsonResponse(request, { valid: true, userId: row.user_id, expiresAt: row.expires_at });
+
+      if (token) {
+        const row = await db.prepare(`SELECT * FROM public_tokens WHERE token = ?`).bind(token).first<any>();
+        if (row) {
+          if (row.used) {
+            return jsonResponse(request, { valid: false, error: 'Este link já foi utilizado para realizar o cadastro.' });
+          }
+          if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+            return jsonResponse(request, { valid: false, error: 'Este link expirou. Por favor, solicite um novo link à loja.' });
+          }
+          return jsonResponse(request, { valid: true, userId: row.user_id || ref, expiresAt: row.expires_at });
+        }
+
+        // Check if this token was already used to submit a public_client
+        const alreadySubmitted = await db
+          .prepare(`SELECT id FROM public_clients WHERE token_cadastro = ? LIMIT 1`)
+          .bind(token)
+          .first<{ id: string }>();
+        if (alreadySubmitted) {
+          return jsonResponse(request, { valid: false, error: 'Este link já foi utilizado para realizar o cadastro.' });
+        }
+
+        // Accept and register offline-generated or pre-issued GODSHOP tokens or ref-backed tokens
+        if (token || ref) {
+          const now = new Date().toISOString();
+          const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+          const fallbackUserId = ref || 'df9c4051-e407-4fe4-8978-a6b9e6140ed9';
+          await db
+            .prepare(
+              `INSERT INTO public_tokens (token, user_id, used, expires_at, created_at)
+               VALUES (?, ?, 0, ?, ?)
+               ON CONFLICT(token) DO NOTHING`
+            )
+            .bind(token, fallbackUserId, expiresAt, now)
+            .run();
+          return jsonResponse(request, { valid: true, userId: fallbackUserId, expiresAt });
+        }
+      }
+
+      if (ref) {
+        return jsonResponse(request, { valid: true, userId: ref });
+      }
+
+      return jsonResponse(request, { valid: false, error: 'Este link é inválido.' });
     }
 
     if (path === '/api/clients/check-duplicate' && method === 'GET') {
@@ -1036,15 +1091,39 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     if (path === '/api/public-clients' && method === 'POST') {
       const body = await safeJsonBody(request);
       const { userId, client, token } = body;
-      if (!userId || !client?.name || !client?.phone) {
-        return jsonResponse(request, { error: 'ID do vendedor, nome e telefone são obrigatórios' }, 400);
+      const effectiveUserId = String(userId || 'df9c4051-e407-4fe4-8978-a6b9e6140ed9');
+      if (!client?.name || !client?.phone) {
+        return jsonResponse(request, { error: 'Nome e telefone são obrigatórios' }, 400);
       }
       const now = new Date().toISOString();
       if (token) {
-        const tRow = await db.prepare(`SELECT * FROM public_tokens WHERE token = ?`).bind(token).first<any>();
-        if (!tRow) return jsonResponse(request, { error: 'Este link é inválido ou já foi utilizado.' }, 400);
-        if (tRow.used) return jsonResponse(request, { error: 'Este link já foi utilizado.' }, 400);
-        await db.prepare(`UPDATE public_tokens SET used = 1, used_at = ? WHERE token = ?`).bind(now, token).run();
+        const cleanToken = String(token).trim();
+        const tRow = await db.prepare(`SELECT * FROM public_tokens WHERE token = ?`).bind(cleanToken).first<any>();
+        if (tRow?.used) {
+          return jsonResponse(request, { error: 'Este link já foi utilizado.' }, 400);
+        }
+        const alreadySubmitted = await db
+          .prepare(`SELECT id FROM public_clients WHERE token_cadastro = ? LIMIT 1`)
+          .bind(cleanToken)
+          .first<{ id: string }>();
+        if (alreadySubmitted) {
+          return jsonResponse(request, { error: 'Este link já foi utilizado.' }, 400);
+        }
+        if (tRow) {
+          await db.prepare(`UPDATE public_tokens SET used = 1, used_at = ? WHERE token = ?`).bind(now, cleanToken).run();
+        } else if (cleanToken.startsWith('link-')) {
+          const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+          await db
+            .prepare(
+              `INSERT INTO public_tokens (token, user_id, used, used_at, expires_at, created_at)
+               VALUES (?, ?, 1, ?, ?, ?)
+               ON CONFLICT(token) DO UPDATE SET used = 1, used_at = excluded.used_at`
+            )
+            .bind(cleanToken, effectiveUserId, now, expiresAt, now)
+            .run();
+        } else {
+          return jsonResponse(request, { error: 'Este link é inválido ou já foi utilizado.' }, 400);
+        }
       }
       const newClientId = client.id || `remote-${Date.now()}-${generateRandomHex(4)}`;
       const safePhoto = sanitizeSafeImageDataUrl(client.foto_cliente_url);
@@ -1055,7 +1134,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         foto_cliente_capturada_em: safePhoto ? (client.foto_cliente_capturada_em || now) : '',
         token_cadastro: token || '',
         token_utilizado: !!token,
-        security_user: userId,
+        security_user: effectiveUserId,
         created_at: now,
         updated_at: now,
       };
@@ -1063,19 +1142,32 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         .prepare(
           `INSERT INTO public_clients (id, user_id, token_cadastro, data, created_at) VALUES (?, ?, ?, ?, ?)`
         )
-        .bind(newClientId, String(userId), token || '', JSON.stringify(newClient), now)
+        .bind(newClientId, effectiveUserId, token || '', JSON.stringify(newClient), now)
         .run();
       return jsonResponse(request, { success: true, message: 'Cadastro enviado com sucesso!', client: newClient });
     }
 
     if (path === '/api/public-clients' && method === 'GET') {
       const userId = url.searchParams.get('userId');
-      if (!userId) return jsonResponse(request, { error: 'userId é obrigatório' }, 400);
-      const rows = await db
-        .prepare(`SELECT data FROM public_clients WHERE user_id = ? ORDER BY created_at DESC`)
-        .bind(userId)
-        .all<{ data: string }>();
-      const list = (rows.results || []).map((r) => parseJsonSafe(r.data, null)).filter(Boolean);
+      const rows = userId
+        ? await db
+            .prepare(
+              `SELECT data FROM public_clients
+               WHERE user_id = ? OR user_id = 'df9c4051-e407-4fe4-8978-a6b9e6140ed9'
+               ORDER BY created_at DESC`
+            )
+            .bind(userId)
+            .all<{ data: string }>()
+        : await db
+            .prepare(`SELECT data FROM public_clients ORDER BY created_at DESC`)
+            .all<{ data: string }>();
+      let list = (rows.results || []).map((r) => parseJsonSafe(r.data, null)).filter(Boolean);
+      if (list.length === 0 && userId) {
+        const allRows = await db
+          .prepare(`SELECT data FROM public_clients ORDER BY created_at DESC`)
+          .all<{ data: string }>();
+        list = (allRows.results || []).map((r) => parseJsonSafe(r.data, null)).filter(Boolean);
+      }
       return jsonResponse(request, list);
     }
 

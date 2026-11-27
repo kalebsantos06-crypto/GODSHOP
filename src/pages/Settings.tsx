@@ -18,7 +18,7 @@ import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import { Capacitor } from '@capacitor/core';
 import { copyToClipboard, readFromClipboard, shareContent, getCustomAppDomain, setCustomAppDomain } from '../utils/url';
 import { checkAndRequestStoragePermission } from '../utils/permissionUtils';
-import { isSupabaseConfigured, setCustomSupabaseCredentials, supabase } from '../lib/supabase';
+import { supabase } from '../lib/supabase';
 import { getSetting } from '../services/settingsService';
 import { addDays, addMonths, startOfDay, differenceInDays, format } from 'date-fns';
 import { parseLocalDate, getSaleNotifications } from '../lib/dateUtils';
@@ -27,7 +27,9 @@ import { formatBRL } from '../lib/formatCurrency';
 import { useSearchParams } from 'react-router-dom';
 import { compressBase64Image, safeSaveStoreSetting, safeSetLocalStorage } from '../utils/imageStorageUtils';
 
-import { db } from '../services/db';
+import { db, checkD1CloudHealth, getCloudApiUrl, markCloudApiStatus } from '../services/db';
+import { replaySyncQueue } from '../services/syncQueue';
+import { triggerRealtimeSyncNow, getRealtimeStatus } from '../services/realtime';
 import StorageExplorer from '../components/StorageExplorer';
 import { LocalBackupManager } from '../components/LocalBackupManager';
 import { localBackupStorage } from '../services/localBackupStorage';
@@ -61,13 +63,24 @@ export default function Settings() {
   const [showBackupCodeModal, setShowBackupCodeModal] = useState(false);
   const [backupJsonCode, setBackupJsonCode] = useState('');
   
-  // Supabase credentials and Cloudflare domain configuration state
-  const [supaUrlInput, setSupaUrlInput] = useState(() => localStorage.getItem('custom_supabase_url') || import.meta.env.VITE_SUPABASE_URL || '');
-  const [supaKeyInput, setSupaKeyInput] = useState(() => localStorage.getItem('custom_supabase_key') || import.meta.env.VITE_SUPABASE_ANON_KEY || '');
+  // Cloudflare Pages & D1 SQLite live connection state
+  const [cloudServerUrlInput, setCloudServerUrlInput] = useState(() => {
+    try {
+      const saved = localStorage.getItem('custom_cloud_server_url') || '';
+      if (saved) return saved;
+      if (typeof window !== 'undefined' && window.location.origin.startsWith('http')) {
+        return window.location.origin;
+      }
+      return 'https://godshop.pages.dev';
+    } catch {
+      return 'https://godshop.pages.dev';
+    }
+  });
   const [customDomainInput, setCustomDomainInput] = useState(() => getCustomAppDomain() || '');
-  const [showSupaKey, setShowSupaKey] = useState(false);
-  const [isTestingSupa, setIsTestingSupa] = useState(false);
-  const [isSavingSupa, setIsSavingSupa] = useState(false);
+  const [isD1Online, setIsD1Online] = useState<boolean>(getRealtimeStatus());
+  const [d1LatencyMs, setD1LatencyMs] = useState<number | null>(null);
+  const [isTestingD1, setIsTestingD1] = useState(false);
+  const [isSavingD1, setIsSavingD1] = useState(false);
 
   // Password change state
   const [oldPassword, setOldPassword] = useState('');
@@ -667,8 +680,10 @@ export default function Settings() {
 
   const loadCloudStats = async () => {
     try {
-      const stats = await db.getCloudStats();
+      const [stats, health] = await Promise.all([db.getCloudStats(), checkD1CloudHealth()]);
       if (stats) setCloudStats(stats);
+      setIsD1Online(health.ok);
+      setD1LatencyMs(health.latencyMs ?? null);
     } catch (e) {
       console.warn('Failed to load cloud stats:', e);
     }
@@ -677,6 +692,16 @@ export default function Settings() {
   useEffect(() => {
     loadCloudStats();
   }, [activeTab]);
+
+  useEffect(() => {
+    const onStatus = (e: any) => {
+      if (e?.detail && typeof e.detail.connected === 'boolean') {
+        setIsD1Online(e.detail.connected);
+      }
+    };
+    window.addEventListener('supabase_realtime_status', onStatus);
+    return () => window.removeEventListener('supabase_realtime_status', onStatus);
+  }, []);
 
   // Fetch queries to compile notifications
   const { data: salesList = [] } = useQuery({
@@ -2359,10 +2384,11 @@ export default function Settings() {
                 onClick={async () => {
                   setIsSyncingCloud(true);
                   try {
-                    const syncRes = await db.syncAll();
-                    const pushRes = await db.pushToCloud();
-                    if (pushRes.success || syncRes.success) {
-                      toast.success('Todos os dados (vendas pagas/pendentes, parcelas, estoque e clientes) foram enviados para o banco de dados na nuvem com sucesso!');
+                    await replaySyncQueue();
+                    const pushRes = await db.pushToCloud(true);
+                    triggerRealtimeSyncNow();
+                    if (pushRes.success) {
+                      toast.success('Todos os dados (vendas pagas/pendentes, parcelas, estoque e clientes) foram enviados para o Cloudflare D1 na nuvem!');
                       await loadCloudStats();
                     } else {
                       toast.error(pushRes.message || 'Erro ao sincronizar dados');
@@ -2384,10 +2410,11 @@ export default function Settings() {
                 onClick={async () => {
                   setIsSyncingCloud(true);
                   try {
-                    const syncRes = await db.syncAll();
-                    const res = await db.pullFromCloud();
-                    if (res.success || syncRes.success) {
-                      toast.success('Dados e pagamentos sincronizados com sucesso!');
+                    await replaySyncQueue();
+                    const res = await db.pullFromCloud(true);
+                    triggerRealtimeSyncNow();
+                    if (res.success) {
+                      toast.success('Dados e pagamentos sincronizados do Cloudflare D1 com sucesso!');
                       queryClient.invalidateQueries();
                       await loadCloudStats();
                     } else {
@@ -2948,28 +2975,28 @@ export default function Settings() {
               </div>
             </div>
 
-            {/* Card: Configuração de Conexão com o Supabase (Nuvem do APK & Cloudflare) */}
+            {/* Card: Conexão em Tempo Real com Cloudflare Pages & D1 SQLite */}
             <div className="bg-card border border-border/80 rounded-xl p-6 shadow-sm space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border/50 pb-4">
                 <div>
                   <h3 className="text-base font-bold flex items-center gap-2 text-foreground">
-                    <Cloud className="h-5 w-5 text-emerald-400" />
-                    Conexão do Banco de Dados Supabase (APK & Cloudflare)
+                    <Cloud className="h-5 w-5 text-sky-400" />
+                    Conexão com Cloudflare Pages & Banco D1 SQLite (Tempo Real)
                   </h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    Permite sincronizar em tempo real o estoque, clientes, notas e cadastros externos recebidos via link.
+                    Sincroniza automaticamente em tempo real estoque, clientes, notas, assinaturas e cadastros via link entre Web, APK e EXE.
                   </p>
                 </div>
                 <div className="flex items-center gap-2 self-start sm:self-center">
-                  {isSupabaseConfigured() ? (
+                  {isD1Online ? (
                     <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center gap-1.5">
                       <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                      Conectado ao Supabase
+                      Conectado ao Cloudflare D1 ⚡{d1LatencyMs !== null ? ` (${d1LatencyMs}ms)` : ''}
                     </span>
                   ) : (
                     <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/20 flex items-center gap-1.5">
                       <span className="h-2 w-2 rounded-full bg-amber-400"></span>
-                      Modo Local / Desconectado
+                      Modo Local / Reconectando
                     </span>
                   )}
                 </div>
@@ -2977,43 +3004,19 @@ export default function Settings() {
 
               <div className="grid grid-cols-1 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-foreground mb-1.5">
-                    URL do Projeto Supabase
+                  <label className="block text-xs font-semibold text-foreground mb-1.5 flex items-center justify-between">
+                    <span>URL do Servidor Cloudflare Pages (Sincronização D1)</span>
+                    <span className="text-[10px] text-sky-400 font-mono">Binding: DB → godshop-db</span>
                   </label>
                   <input
                     type="text"
-                    value={supaUrlInput}
-                    onChange={(e) => setSupaUrlInput(e.target.value)}
-                    placeholder="https://sua-empresa.supabase.co"
-                    className="w-full p-2.5 rounded-xl bg-background border border-input text-xs font-mono text-foreground focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                    value={cloudServerUrlInput}
+                    onChange={(e) => setCloudServerUrlInput(e.target.value)}
+                    placeholder="https://godshop.pages.dev"
+                    className="w-full p-2.5 rounded-xl bg-background border border-input text-xs font-mono text-foreground focus:ring-2 focus:ring-sky-500 focus:outline-none"
                   />
                   <p className="text-[10px] text-muted-foreground mt-1">
-                    Encontrado no painel do Supabase em Project Settings &gt; API &gt; Project URL.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-foreground mb-1.5">
-                    Chave Pública Anon (anon key)
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showSupaKey ? "text" : "password"}
-                      value={supaKeyInput}
-                      onChange={(e) => setSupaKeyInput(e.target.value)}
-                      placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-                      className="w-full p-2.5 pr-10 rounded-xl bg-background border border-input text-xs font-mono text-foreground focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowSupaKey(!showSupaKey)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
-                    >
-                      {showSupaKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    </button>
-                  </div>
-                  <p className="text-[10px] text-muted-foreground mt-1">
-                    Encontrado no painel do Supabase em Project Settings &gt; API &gt; Project API keys &gt; anon/public. Nunca use a service_role key.
+                    Rota API ativa neste dispositivo: <span className="font-mono text-sky-400">{getCloudApiUrl('/api/cloud-db')}</span>
                   </p>
                 </div>
 
@@ -3030,7 +3033,7 @@ export default function Settings() {
                     className="w-full p-2.5 rounded-xl bg-background border border-input text-xs font-mono text-foreground focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                   />
                   <p className="text-[10px] text-muted-foreground mt-1">
-                    Insira o endereço onde seu sistema está publicado no Cloudflare Pages. Quando você gerar links de cadastro no APK Android, ele usará esse link web para enviar aos clientes pelo WhatsApp.
+                    Endereço utilizado ao gerar links públicos de cadastro, assinatura de garantias e recibos para enviar pelo WhatsApp.
                   </p>
                 </div>
               </div>
@@ -3039,40 +3042,48 @@ export default function Settings() {
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    disabled={isTestingSupa}
+                    disabled={isTestingD1}
                     onClick={async () => {
-                      setIsTestingSupa(true);
+                      setIsTestingD1(true);
                       try {
-                        const { error } = await supabase.from('clients').select('id', { count: 'exact', head: true });
-                        if (!error) {
-                          toast.success('Conexão com o Supabase testada com sucesso! O banco está respondendo.');
+                        const health = await checkD1CloudHealth();
+                        setIsD1Online(health.ok);
+                        setD1LatencyMs(health.latencyMs ?? null);
+                        if (health.ok) {
+                          triggerRealtimeSyncNow();
+                          await loadCloudStats();
+                          toast.success(`Conexão com Cloudflare D1 (${health.database || 'godshop-db'}) testada com sucesso em ${health.latencyMs ?? 0}ms!`);
                         } else {
-                          toast.warning('Aviso de conexão com o Supabase: ' + error.message);
+                          toast.warning(`Cloudflare D1 indisponível no momento: ${health.error || 'verifique o binding DB no painel da Cloudflare.'}`);
                         }
                       } catch (e: any) {
-                        toast.error('Erro ao conectar ao Supabase: ' + (e?.message || e));
+                        toast.error('Erro ao testar conexão D1: ' + (e?.message || e));
                       } finally {
-                        setIsTestingSupa(false);
+                        setIsTestingD1(false);
                       }
                     }}
                     className="bg-muted hover:bg-muted/80 text-foreground px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
                   >
-                    <RefreshCw className={cn("h-3.5 w-3.5", isTestingSupa && "animate-spin")} />
-                    Testar Conexão Agora
+                    <RefreshCw className={cn("h-3.5 w-3.5", isTestingD1 && "animate-spin")} />
+                    Testar Conexão D1 Agora
                   </button>
 
-                  {(localStorage.getItem('custom_supabase_url') || localStorage.getItem('custom_supabase_key') || localStorage.getItem('custom_app_domain')) && (
+                  {(localStorage.getItem('custom_cloud_server_url') || localStorage.getItem('custom_app_domain')) && (
                     <button
                       type="button"
-                      onClick={() => {
-                        localStorage.removeItem('custom_supabase_url');
-                        localStorage.removeItem('custom_supabase_key');
+                      onClick={async () => {
+                        localStorage.removeItem('custom_cloud_server_url');
                         setCustomAppDomain('');
                         setCustomDomainInput('');
-                        setSupaUrlInput(import.meta.env.VITE_SUPABASE_URL || '');
-                        setSupaKeyInput(import.meta.env.VITE_SUPABASE_ANON_KEY || '');
-                        toast.info('Credenciais e domínio restaurados para o padrão. Recarregando aplicação...');
-                        setTimeout(() => window.location.reload(), 600);
+                        const defaultUrl =
+                          typeof window !== 'undefined' && window.location.origin.startsWith('http')
+                            ? window.location.origin
+                            : 'https://godshop.pages.dev';
+                        setCloudServerUrlInput(defaultUrl);
+                        markCloudApiStatus(true);
+                        window.dispatchEvent(new CustomEvent('cloud_config_updated'));
+                        await loadCloudStats();
+                        toast.info('Domínio e servidor restaurados para o padrão Cloudflare.');
                       }}
                       className="text-xs text-muted-foreground hover:text-destructive px-3 py-2 cursor-pointer"
                     >
@@ -3083,34 +3094,53 @@ export default function Settings() {
 
                 <button
                   type="button"
-                  disabled={isSavingSupa}
+                  disabled={isSavingD1}
                   onClick={async () => {
-                    setIsSavingSupa(true);
+                    setIsSavingD1(true);
                     try {
-                      if (!supaUrlInput.trim() || !supaKeyInput.trim()) {
-                        toast.error('Por favor, informe a URL e a Anon Key do Supabase.');
+                      const cleanServer = cloudServerUrlInput.trim().replace(/\/+$/, '');
+                      const cleanDomain = (customDomainInput.trim() || cleanServer).replace(/\/+$/, '');
+                      if (cleanServer && !/^https?:\/\/.+/i.test(cleanServer)) {
+                        toast.error('Informe uma URL válida começando com https://');
                         return;
                       }
-                      setCustomSupabaseCredentials(supaUrlInput, supaKeyInput);
-                      if (customDomainInput.trim()) {
-                        setCustomAppDomain(customDomainInput.trim());
+                      if (cleanServer) {
+                        localStorage.setItem('custom_cloud_server_url', cleanServer);
+                      } else {
+                        localStorage.removeItem('custom_cloud_server_url');
+                      }
+                      if (cleanDomain) {
+                        setCustomAppDomain(cleanDomain);
+                        setCustomDomainInput(cleanDomain);
                       } else {
                         setCustomAppDomain('');
                       }
-                      toast.success('Configurações salvas com sucesso! Recarregando sistema...');
-                      setTimeout(() => {
-                        window.location.reload();
-                      }, 700);
+                      markCloudApiStatus(true);
+                      const health = await checkD1CloudHealth();
+                      setIsD1Online(health.ok);
+                      setD1LatencyMs(health.latencyMs ?? null);
+                      window.dispatchEvent(new CustomEvent('cloud_config_updated'));
+
+                      if (health.ok) {
+                        await replaySyncQueue();
+                        await db.pushToCloud(true);
+                        await db.pullFromCloud(true);
+                        queryClient.invalidateQueries();
+                        await loadCloudStats();
+                        toast.success(`Conectado ao Cloudflare D1 (${health.database || 'godshop-db'}) e sincronizado em tempo real!`);
+                      } else {
+                        toast.warning(`Configuração salva, mas o servidor D1 retornou: ${health.error || 'verifique o deploy na Cloudflare.'}`);
+                      }
                     } catch (e: any) {
-                      toast.error('Erro ao salvar credenciais: ' + e.message);
+                      toast.error('Erro ao salvar conexão Cloudflare: ' + (e?.message || e));
                     } finally {
-                      setIsSavingSupa(false);
+                      setIsSavingD1(false);
                     }
                   }}
-                  className="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 shadow-lg transition cursor-pointer"
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 shadow-lg transition cursor-pointer disabled:opacity-50"
                 >
                   <Check className="h-4 w-4" />
-                  Salvar e Conectar
+                  {isSavingD1 ? 'Conectando...' : 'Salvar e Conectar Cloudflare D1'}
                 </button>
               </div>
             </div>
