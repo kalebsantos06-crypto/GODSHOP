@@ -643,12 +643,17 @@ export const getCloudApiUrl = (endpoint: string): string => {
   let baseUrl = '';
   if (typeof window !== 'undefined') {
     const customServer = localStorage.getItem('custom_cloud_server_url');
-    const origin = window.location.origin;
+    const origin = window.location.origin || '';
+    const isCapacitorNative =
+      Boolean((window as any).Capacitor?.isNativePlatform?.()) ||
+      origin.startsWith('capacitor:') ||
+      origin.startsWith('file:') ||
+      ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+        !window.location.port);
     const isHttpWebOrigin =
+      !isCapacitorNative &&
       Boolean(origin) &&
-      origin.startsWith('http') &&
-      !origin.startsWith('capacitor:') &&
-      !origin.startsWith('file:');
+      origin.startsWith('http');
 
     if (
       customServer &&

@@ -8,7 +8,7 @@ export const isSupabaseConfigured = () => false;
 export const isD1Configured = () => true;
 export const checkSupabaseConnection = async () => {
   try {
-    const res = await fetch('/api/d1/health');
+    const res = await fetch(buildAuthUrl('/api/d1/health'));
     return res.ok;
   } catch {
     return false;
@@ -138,15 +138,17 @@ export async function verifyOfflinePassword(
 }
 
 function getApiBase(): string {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined') return 'https://godshop.pages.dev';
   try {
     const customServer = localStorage.getItem('custom_cloud_server_url');
-    const origin = window.location.origin;
-    const isHttpOrigin =
-      Boolean(origin) &&
-      origin.startsWith('http') &&
-      !origin.startsWith('capacitor:') &&
-      !origin.startsWith('file:');
+    const origin = window.location.origin || '';
+    const isCapacitorNative =
+      Boolean((window as any).Capacitor?.isNativePlatform?.()) ||
+      origin.startsWith('capacitor:') ||
+      origin.startsWith('file:') ||
+      ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+        !window.location.port);
+    const isHttpOrigin = !isCapacitorNative && Boolean(origin) && origin.startsWith('http');
     if (
       customServer &&
       customServer.startsWith('http') &&
@@ -155,8 +157,12 @@ function getApiBase(): string {
       return customServer.replace(/\/$/, '');
     }
     if (isHttpOrigin) return origin.replace(/\/$/, '');
+    const customDomain = localStorage.getItem('custom_app_domain');
+    if (customDomain && customDomain.startsWith('http')) {
+      return customDomain.replace(/\/$/, '');
+    }
   } catch {}
-  return '';
+  return 'https://godshop.pages.dev';
 }
 
 function buildAuthUrl(path: string): string {

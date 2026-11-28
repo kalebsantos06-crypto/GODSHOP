@@ -1,0 +1,15 @@
+{
+	"appId": "com.godshop.app",
+	"appName": "Godshop",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https"
+	},
+	"android": {},
+	"plugins": {
+		"LocalNotifications": {
+			"iconColor": "#10b981",
+			"sound": "default"
+		}
+	}
+}
