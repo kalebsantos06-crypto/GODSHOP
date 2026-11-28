@@ -5,9 +5,9 @@ import {
   fetchPendingRemoteClients, 
   dismissPendingRemoteClients 
 } from '../services/clientLinkService';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { db } from '../services/db';
+import { db, checkD1CloudHealth } from '../services/db';
+import { getRealtimeStatus } from '../services/realtime';
 import { Plus, Trash2, Phone, Edit2, MessageCircle, Link as LinkIcon, Copy, Check, Mail, FileText, MapPin, Eye, Shield, Laptop, Calendar, User, Info, Smartphone, FileSpreadsheet, X, Sparkles, ZoomIn, ZoomOut, RotateCw, Printer, Download, CreditCard, ExternalLink, Lock, RefreshCw, Share2, Camera } from 'lucide-react';
 import { toast } from 'sonner';
 import ConfirmationModal from '../components/ui/ConfirmationModal';
@@ -30,6 +30,7 @@ export default function Clients() {
   const [showLinkModal, setShowLinkModal] = useState(false);
   const [generatedLinkUrl, setGeneratedLinkUrl] = useState('');
   const [isGeneratingLink, setIsGeneratingLink] = useState(false);
+  const [isD1Online, setIsD1Online] = useState<boolean | null>(() => (getRealtimeStatus() ? true : null));
 
   // Registration confirmation modals state
   const [pendingConfirmAction, setPendingConfirmAction] = useState<{
@@ -397,28 +398,61 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
     refetchInterval: 10000, // auto-refetch every 10 seconds to catch remote registrations
   });
 
-  // Real-time synchronization for new client registrations via Supabase
+  // Track real-time Cloudflare D1 connection state cleanly
   useEffect(() => {
-    if (!isSupabaseConfigured()) return;
-    try {
-      const channel = supabase
-        .channel('realtime_public_clients_list')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'public_clients' }, () => {
-          queryClient.invalidateQueries({ queryKey: ['pendingRemote'] });
-        })
-        .subscribe();
+    let active = true;
+    const verifyCloud = async () => {
+      try {
+        const health = await checkD1CloudHealth();
+        if (active) setIsD1Online(health.ok);
+      } catch {
+        if (active) setIsD1Online(false);
+      }
+    };
+    verifyCloud();
 
-      return () => {
-        supabase.removeChannel(channel);
-      };
-    } catch (e) {
-      console.warn('Realtime subscription notice:', e);
-    }
+    const handleRealtimeStatus = (e: any) => {
+      if (e?.detail && typeof e.detail.connected === 'boolean') {
+        setIsD1Online(e.detail.connected);
+      }
+    };
+    const handleCloudChange = () => {
+      verifyCloud();
+      queryClient.invalidateQueries({ queryKey: ['pendingRemote'] });
+    };
+    const handleSyncDone = () => {
+      queryClient.invalidateQueries({ queryKey: ['pendingRemote'] });
+    };
+
+    window.addEventListener('supabase_realtime_status', handleRealtimeStatus);
+    window.addEventListener('cloud_config_updated', handleCloudChange);
+    window.addEventListener('supabase_realtime_change', handleSyncDone);
+    return () => {
+      active = false;
+      window.removeEventListener('supabase_realtime_status', handleRealtimeStatus);
+      window.removeEventListener('cloud_config_updated', handleCloudChange);
+      window.removeEventListener('supabase_realtime_change', handleSyncDone);
+    };
   }, [queryClient]);
 
-  // Synchronize when any remote client is dismissed locally or across tabs
+  // Synchronize immediately when any remote client is dismissed locally or across tabs
   useEffect(() => {
-    const handleDismissedEvent = () => {
+    const handleDismissedEvent = (e: any) => {
+      const dismissedIds: string[] = Array.isArray(e?.detail?.clientIds) ? e.detail.clientIds : [];
+      if (dismissedIds.length > 0) {
+        const dismissedSet = new Set(dismissedIds.map((v) => String(v || '').trim()).filter(Boolean));
+        const filterOut = (old: any[] = []) =>
+          Array.isArray(old)
+            ? old.filter(
+                (item: any) =>
+                  !dismissedSet.has(String(item?.id || '').trim()) &&
+                  !dismissedSet.has(String(item?.token_cadastro || '').trim()) &&
+                  !dismissedSet.has(String(item?.token || '').trim())
+              )
+            : [];
+        queryClient.setQueriesData({ queryKey: ['pendingRemote'] }, filterOut);
+        queryClient.setQueriesData({ queryKey: ['externalRegistrations'] }, filterOut);
+      }
       queryClient.invalidateQueries({ queryKey: ['pendingRemote'] });
     };
     window.addEventListener('remote_client_dismissed', handleDismissedEvent);
@@ -430,6 +464,7 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
       const { id: remoteId, created_at, ...cleanClient } = remoteClient;
       const tokensToDismiss = [remoteId];
       if (remoteClient.token_cadastro) tokensToDismiss.push(remoteClient.token_cadastro);
+      if (remoteClient.token) tokensToDismiss.push(remoteClient.token);
 
       // 1. Immediately dismiss so it disappears persistently on all devices
       await dismissPendingRemoteClients(user?.id || 'admin', [remoteId], tokensToDismiss);
@@ -445,12 +480,24 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
       return savedClient;
     },
     onMutate: async (remoteClient: any) => {
-      // Optimistic update: immediately drop from UI list
-      const targetId = remoteClient?.id;
-      const targetToken = remoteClient?.token_cadastro;
-      queryClient.setQueryData(['pendingRemote', user?.id], (old: any[] = []) =>
-        old.filter((item: any) => item.id !== targetId && item.token_cadastro !== targetId && item.token_cadastro !== targetToken)
+      await queryClient.cancelQueries({ queryKey: ['pendingRemote'] });
+      await queryClient.cancelQueries({ queryKey: ['externalRegistrations'] });
+      const ids = new Set(
+        [remoteClient?.id, remoteClient?.token_cadastro, remoteClient?.token]
+          .map((v) => String(v || '').trim())
+          .filter(Boolean)
       );
+      const filterOut = (old: any[] = []) =>
+        Array.isArray(old)
+          ? old.filter(
+              (item: any) =>
+                !ids.has(String(item?.id || '').trim()) &&
+                !ids.has(String(item?.token_cadastro || '').trim()) &&
+                !ids.has(String(item?.token || '').trim())
+            )
+          : [];
+      queryClient.setQueriesData({ queryKey: ['pendingRemote'] }, filterOut);
+      queryClient.setQueriesData({ queryKey: ['externalRegistrations'] }, filterOut);
     },
     onSuccess: (savedClient, remoteClient) => {
       queryClient.invalidateQueries({ queryKey: ['clients'] });
@@ -491,19 +538,35 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
 
   const rejectRemoteMutation = useMutation({
     mutationFn: async (remoteClientOrId: any) => {
-      const remoteId = typeof remoteClientOrId === 'string' ? remoteClientOrId : remoteClientOrId.id;
-      const token = typeof remoteClientOrId === 'object' ? remoteClientOrId.token_cadastro : undefined;
-      const tokensToDismiss = [remoteId];
-      if (token) tokensToDismiss.push(token);
+      const remoteId = typeof remoteClientOrId === 'string' ? remoteClientOrId : remoteClientOrId?.id;
+      const tokenCadastro = typeof remoteClientOrId === 'object' ? remoteClientOrId?.token_cadastro : undefined;
+      const tokenVal = typeof remoteClientOrId === 'object' ? remoteClientOrId?.token : undefined;
+      const tokensToDismiss = [remoteId, tokenCadastro, tokenVal].filter(Boolean) as string[];
 
-      await dismissPendingRemoteClients(user?.id || 'admin', [remoteId], tokensToDismiss);
+      await dismissPendingRemoteClients(user?.id || 'admin', remoteId ? [remoteId] : [], tokensToDismiss);
     },
     onMutate: async (remoteClientOrId: any) => {
-      // Optimistic update: immediately drop from UI list
-      const targetId = typeof remoteClientOrId === 'string' ? remoteClientOrId : remoteClientOrId.id;
-      queryClient.setQueryData(['pendingRemote', user?.id], (old: any[] = []) =>
-        old.filter((item: any) => item.id !== targetId && item.token_cadastro !== targetId)
+      await queryClient.cancelQueries({ queryKey: ['pendingRemote'] });
+      await queryClient.cancelQueries({ queryKey: ['externalRegistrations'] });
+      const ids = new Set(
+        (typeof remoteClientOrId === 'string'
+          ? [remoteClientOrId]
+          : [remoteClientOrId?.id, remoteClientOrId?.token_cadastro, remoteClientOrId?.token]
+        )
+          .map((v) => String(v || '').trim())
+          .filter(Boolean)
       );
+      const filterOut = (old: any[] = []) =>
+        Array.isArray(old)
+          ? old.filter(
+              (item: any) =>
+                !ids.has(String(item?.id || '').trim()) &&
+                !ids.has(String(item?.token_cadastro || '').trim()) &&
+                !ids.has(String(item?.token || '').trim())
+            )
+          : [];
+      queryClient.setQueriesData({ queryKey: ['pendingRemote'] }, filterOut);
+      queryClient.setQueriesData({ queryKey: ['externalRegistrations'] }, filterOut);
     },
     onSuccess: () => {
       refetchPending();
@@ -949,15 +1012,15 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
         </div>
       )}
 
-      {/* Aviso de Modo Local no APK (se Supabase não estiver configurado) */}
-      {!isSupabaseConfigured() && (
+      {/* Aviso de Modo Local apenas quando o Cloudflare D1 estiver realmente desconectado */}
+      {isD1Online === false && (
         <div className="bg-amber-500/10 border border-amber-500/20 rounded-xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-amber-300">
           <div className="flex items-center gap-2.5">
             <Info className="h-5 w-5 text-amber-400 shrink-0" />
             <div>
-              <p className="font-bold text-amber-400">Aplicativo em Modo Local / Nuvem Desconectada</p>
+              <p className="font-bold text-amber-400">Aplicativo em Modo Local / Nuvem D1 Desconectada</p>
               <p className="text-muted-foreground text-[11px] mt-0.5">
-                Para que os cadastros preenchidos pelos seus clientes no Cloudflare apareçam automaticamente aqui no seu APK, conecte o Supabase em <strong>Configurações &gt; Backup &amp; Nuvem</strong>.
+                Para que os cadastros preenchidos pelos seus clientes no Cloudflare apareçam automaticamente em tempo real, conecte o servidor Cloudflare D1 em <strong>Configurações &gt; Backup &amp; Nuvem</strong>.
               </p>
             </div>
           </div>

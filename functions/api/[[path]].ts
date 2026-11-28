@@ -1174,9 +1174,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     if (path === '/api/public-clients/sync-done' && method === 'POST') {
       const body = await safeJsonBody(request);
       const clientIds: string[] = Array.isArray(body.clientIds) ? body.clientIds : [];
-      for (const cid of clientIds) {
+      for (const rawCid of clientIds) {
+        const cid = String(rawCid || '').trim();
+        if (!cid) continue;
         await db.prepare(`DELETE FROM public_clients WHERE id = ? OR token_cadastro = ?`).bind(cid, cid).run();
-        await db.prepare(`DELETE FROM public_tokens WHERE token = ?`).bind(cid).run();
+        await db.prepare(`UPDATE public_tokens SET used = 1, client_data = NULL WHERE token = ?`).bind(cid).run();
       }
       return jsonResponse(request, { success: true });
     }

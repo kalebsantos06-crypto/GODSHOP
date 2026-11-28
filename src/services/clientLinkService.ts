@@ -421,109 +421,206 @@ export async function submitClientRemoteRegistration(
 
 /**
  * Fetches pending remote client registrations for the merchant dashboard.
- * Queries Supabase public_clients, public_tokens, and local storage combined,
- * and filters out any registrations that have been accepted, rejected, or dismissed.
+ * Queries local storage and Cloudflare D1 / Express backend,
+ * and strictly filters out any registrations that have been accepted, rejected, or dismissed.
  */
+const PENDING_DISMISS_SYNC_KEY = 'godshop_pending_dismiss_sync';
+const dismissedMemorySet = new Set<string>();
 let pendingClientsInFlight: Promise<any[]> | null = null;
 let lastPendingClientsTs = 0;
 let lastPendingClientsCache: any[] = [];
+let dismissMutationVersion = 0;
 
-export async function fetchPendingRemoteClients(userId?: string): Promise<any[]> {
+function collectDismissedSet(): Set<string> {
+  const combined = new Set<string>(dismissedMemorySet);
+  const stored = getDismissedClientIds();
+  for (const id of stored) {
+    const clean = String(id || '').trim();
+    if (clean) combined.add(clean);
+  }
+  return combined;
+}
+
+function isRemoteItemDismissed(item: any, dismissedSet?: Set<string>): boolean {
+  if (!item) return true;
+  const set = dismissedSet || collectDismissedSet();
+  const itemId = item.id ? String(item.id).trim() : '';
+  const itemTokCad = item.token_cadastro ? String(item.token_cadastro).trim() : '';
+  const itemTok = item.token ? String(item.token).trim() : '';
+  if (itemId && set.has(itemId)) return true;
+  if (itemTokCad && set.has(itemTokCad)) return true;
+  if (itemTok && set.has(itemTok)) return true;
+  return false;
+}
+
+function getPendingDismissSyncIds(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PENDING_DISMISS_SYNC_KEY) || '[]');
+    return Array.isArray(raw) ? raw.map((v) => String(v || '').trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePendingDismissSyncIds(ids: string[]) {
+  try {
+    const unique = Array.from(new Set(ids.map((v) => String(v || '').trim()).filter(Boolean))).slice(-500);
+    if (unique.length === 0) {
+      localStorage.removeItem(PENDING_DISMISS_SYNC_KEY);
+    } else {
+      localStorage.setItem(PENDING_DISMISS_SYNC_KEY, JSON.stringify(unique));
+    }
+  } catch {}
+}
+
+async function flushPendingDismissSync(userId?: string, extraIds: string[] = []): Promise<void> {
+  const queued = getPendingDismissSyncIds();
+  const merged = Array.from(new Set([...queued, ...extraIds].map((v) => String(v || '').trim()).filter(Boolean)));
+  if (merged.length === 0) return;
+
+  try {
+    const syncUrl = getCloudApiUrl('/api/public-clients/sync-done');
+    const res = await fetch(syncUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: userId || 'admin', clientIds: merged }),
+    });
+    if (res.ok) {
+      const stillQueued = getPendingDismissSyncIds().filter((id) => !merged.includes(id));
+      savePendingDismissSyncIds(stillQueued);
+    } else {
+      savePendingDismissSyncIds(merged);
+    }
+  } catch {
+    savePendingDismissSyncIds(merged);
+  }
+}
+
+export async function fetchPendingRemoteClients(userId?: string, forceRefresh = false): Promise<any[]> {
   if (pendingClientsInFlight) {
-    return pendingClientsInFlight;
+    const inFlightResult = await pendingClientsInFlight;
+    const latestSet = collectDismissedSet();
+    return inFlightResult.filter((item) => !isRemoteItemDismissed(item, latestSet));
   }
-  if (Date.now() - lastPendingClientsTs < 15000) {
-    return lastPendingClientsCache;
+
+  if (!forceRefresh && Date.now() - lastPendingClientsTs < 15000) {
+    const latestSet = collectDismissedSet();
+    const filteredCache = lastPendingClientsCache.filter((item) => !isRemoteItemDismissed(item, latestSet));
+    lastPendingClientsCache = filteredCache;
+    return filteredCache;
   }
+
+  const startVersion = dismissMutationVersion;
 
   pendingClientsInFlight = (async () => {
-  const combinedMap = new Map<string, any>();
-  const dismissedList = getDismissedClientIds();
-  const dismissedSet = new Set<string>(dismissedList);
+    // Retry any pending server-side dismissals before fetching so ghost records are removed
+    if (canAttemptCloudApi() && getPendingDismissSyncIds().length > 0) {
+      await flushPendingDismissSync(userId);
+    }
 
-  const isDismissed = (item: any): boolean => {
-    if (!item) return true;
-    if (item.id && dismissedSet.has(item.id)) return true;
-    if (item.token_cadastro && dismissedSet.has(item.token_cadastro)) return true;
-    if (item.token && dismissedSet.has(item.token)) return true;
-    return false;
-  };
+    const combinedMap = new Map<string, any>();
+    const initialDismissedSet = collectDismissedSet();
 
-  // 1. Check local pending clients first
-  try {
-    const localList: any[] = JSON.parse(localStorage.getItem(LOCAL_PENDING_CLIENTS_KEY) || '[]');
-    localList.forEach(item => {
-      if (item && item.id && !isDismissed(item)) {
-        combinedMap.set(item.id, item);
-      }
-    });
-  } catch (e) {}
-
-  // 2. Supabase public_clients table
-  if (isSupabaseConfigured()) {
+    // 1. Check local pending clients first
     try {
-      const { data, error } = await supabase
-        .from('public_clients')
-        .select('*')
-        .order('created_at', { ascending: false });
+      const localList: any[] = JSON.parse(localStorage.getItem(LOCAL_PENDING_CLIENTS_KEY) || '[]');
+      localList.forEach((item) => {
+        if (item && item.id && !isRemoteItemDismissed(item, initialDismissedSet)) {
+          combinedMap.set(item.id, item);
+        }
+      });
+    } catch {}
 
-      if (!error && Array.isArray(data)) {
-        data.forEach(item => {
-          if (item && item.id && !isDismissed(item) && !combinedMap.has(item.id)) {
-            combinedMap.set(item.id, item);
-          }
-        });
-      }
-    } catch (e) {}
+    // 2. Supabase public_clients table (no-op when using Cloudflare D1)
+    if (isSupabaseConfigured()) {
+      try {
+        const { data, error } = await supabase
+          .from('public_clients')
+          .select('*')
+          .order('created_at', { ascending: false });
 
-    // 3. Also check public_tokens for any client_data
-    try {
-      const { data: tokenData, error: tokenErr } = await supabase
-        .from('public_tokens')
-        .select('*')
-        .eq('used', true);
-
-      if (!tokenErr && Array.isArray(tokenData)) {
-        tokenData.forEach(t => {
-          if (t.client_data && !isDismissed({ token: t.token })) {
-            const clientItem = typeof t.client_data === 'string' ? JSON.parse(t.client_data) : t.client_data;
-            if (clientItem && clientItem.id && !isDismissed(clientItem) && !combinedMap.has(clientItem.id)) {
-              combinedMap.set(clientItem.id, {
-                ...clientItem,
-                token_cadastro: clientItem.token_cadastro || t.token
-              });
+        if (!error && Array.isArray(data)) {
+          data.forEach((item) => {
+            if (item && item.id && !isRemoteItemDismissed(item, initialDismissedSet) && !combinedMap.has(item.id)) {
+              combinedMap.set(item.id, item);
             }
-          }
-        });
-      }
-    } catch (e) {}
-  }
+          });
+        }
+      } catch {}
 
-  // 4. Try Express server API (works seamlessly across APK, EXE, and Web via getCloudApiUrl)
-  if (canAttemptCloudApi()) {
-    try {
-      const endpoint = userId ? `/api/public-clients?userId=${encodeURIComponent(userId)}` : '/api/public-clients';
-      const serverUrl = getCloudApiUrl(endpoint);
-      const serverList = await safeFetchJson<any[] | null>(serverUrl, undefined, null);
-      if (Array.isArray(serverList)) {
-        markCloudApiStatus(true);
-        serverList.forEach(item => {
-          if (item && item.id && !isDismissed(item) && !combinedMap.has(item.id)) {
-            combinedMap.set(item.id, item);
+      try {
+        const { data: tokenData, error: tokenErr } = await supabase
+          .from('public_tokens')
+          .select('*')
+          .eq('used', true);
+
+        if (!tokenErr && Array.isArray(tokenData)) {
+          tokenData.forEach((t) => {
+            if (t.client_data && !isRemoteItemDismissed({ token: t.token }, initialDismissedSet)) {
+              const clientItem = typeof t.client_data === 'string' ? JSON.parse(t.client_data) : t.client_data;
+              if (clientItem && clientItem.id && !isRemoteItemDismissed(clientItem, initialDismissedSet) && !combinedMap.has(clientItem.id)) {
+                combinedMap.set(clientItem.id, {
+                  ...clientItem,
+                  token_cadastro: clientItem.token_cadastro || t.token,
+                });
+              }
+            }
+          });
+        }
+      } catch {}
+    }
+
+    // 3. Try Cloudflare D1 / Express server API (works across APK, EXE, and Web via getCloudApiUrl)
+    if (canAttemptCloudApi()) {
+      try {
+        const endpoint = userId ? `/api/public-clients?userId=${encodeURIComponent(userId)}` : '/api/public-clients';
+        const serverUrl = getCloudApiUrl(endpoint);
+        const serverList = await safeFetchJson<any[] | null>(serverUrl, undefined, null);
+        if (Array.isArray(serverList)) {
+          markCloudApiStatus(true);
+          const currentDismissedSet = collectDismissedSet();
+          const orphanedDismissedIds: string[] = [];
+
+          serverList.forEach((item) => {
+            if (!item || !item.id) return;
+            if (isRemoteItemDismissed(item, currentDismissedSet)) {
+              orphanedDismissedIds.push(item.id);
+              if (item.token_cadastro) orphanedDismissedIds.push(item.token_cadastro);
+              if (item.token) orphanedDismissedIds.push(item.token);
+              return;
+            }
+            if (!combinedMap.has(item.id)) {
+              combinedMap.set(item.id, item);
+            }
+          });
+
+          // If the server still held any previously dismissed items, purge them permanently in background
+          if (orphanedDismissedIds.length > 0) {
+            flushPendingDismissSync(userId, orphanedDismissedIds).catch(() => {});
           }
-        });
-      } else {
+        } else {
+          markCloudApiStatus(false);
+        }
+      } catch {
         markCloudApiStatus(false);
       }
-    } catch {
-      markCloudApiStatus(false);
     }
-  }
 
-  const result = Array.from(combinedMap.values());
-  lastPendingClientsCache = result;
-  lastPendingClientsTs = Date.now();
-  return result;
+    // Re-filter against the latest dismissed set in case a dismissal happened while network fetch was in-flight
+    const latestDismissedSet = collectDismissedSet();
+    const result = Array.from(combinedMap.values()).filter(
+      (item) => !isRemoteItemDismissed(item, latestDismissedSet)
+    );
+
+    if (dismissMutationVersion === startVersion) {
+      lastPendingClientsCache = result;
+      lastPendingClientsTs = Date.now();
+    } else {
+      lastPendingClientsCache = result;
+      lastPendingClientsTs = 0;
+    }
+
+    return result;
   })().finally(() => {
     pendingClientsInFlight = null;
   });
@@ -533,48 +630,53 @@ export async function fetchPendingRemoteClients(userId?: string): Promise<any[]>
 
 /**
  * Dismisses / marks remote client registrations as synchronized or rejected.
- * Completely cleans Supabase (both public_clients and public_tokens),
- * local storage caches, and Express backend, guaranteeing the item disappears forever.
+ * Synchronously updates in-memory + localStorage caches, cleans server backend,
+ * and guarantees the item disappears immediately and never pops back.
  */
 export async function dismissPendingRemoteClients(
-  userId: string, 
-  clientIds: string[], 
+  userId: string,
+  clientIds: string[],
   tokens?: string[]
 ): Promise<void> {
   const allIdsToDismiss: string[] = [];
-  
+
   if (Array.isArray(clientIds)) {
-    clientIds.forEach(id => {
-      if (id && typeof id === 'string') allIdsToDismiss.push(id.trim());
+    clientIds.forEach((id) => {
+      if (id && typeof id === 'string' && id.trim()) allIdsToDismiss.push(id.trim());
     });
   }
   if (Array.isArray(tokens)) {
-    tokens.forEach(tok => {
-      if (tok && typeof tok === 'string') allIdsToDismiss.push(tok.trim());
+    tokens.forEach((tok) => {
+      if (tok && typeof tok === 'string' && tok.trim()) allIdsToDismiss.push(tok.trim());
     });
   }
 
-  if (!allIdsToDismiss.length) return;
+  const uniqueIds = Array.from(new Set(allIdsToDismiss));
+  if (!uniqueIds.length) return;
 
-  // 1. Immediately record in persistent dismissed IDs (prevents ghost re-queries)
-  recordDismissedClientIds(allIdsToDismiss);
+  // 1. Immediately update in-memory set, version counter, and cache BEFORE any async call
+  dismissMutationVersion++;
+  uniqueIds.forEach((id) => dismissedMemorySet.add(id));
+  recordDismissedClientIds(uniqueIds);
+
+  const currentDismissedSet = collectDismissedSet();
+  lastPendingClientsCache = lastPendingClientsCache.filter(
+    (item) => !isRemoteItemDismissed(item, currentDismissedSet)
+  );
+  lastPendingClientsTs = 0;
 
   // 2. Remove from local storage pending list
   try {
     const localList: any[] = JSON.parse(localStorage.getItem(LOCAL_PENDING_CLIENTS_KEY) || '[]');
-    const filtered = localList.filter(item => 
-      !allIdsToDismiss.includes(item.id) && 
-      !allIdsToDismiss.includes(item.token_cadastro) &&
-      !allIdsToDismiss.includes(item.token)
-    );
+    const filtered = localList.filter((item) => !isRemoteItemDismissed(item, currentDismissedSet));
     localStorage.setItem(LOCAL_PENDING_CLIENTS_KEY, JSON.stringify(filtered));
-  } catch (e) {}
+  } catch {}
 
   // 3. Remove/clean from local storage stored tokens
   try {
     const localTokens = getStoredTokens();
     let tokensChanged = false;
-    for (const id of allIdsToDismiss) {
+    for (const id of uniqueIds) {
       if (localTokens[id]) {
         delete localTokens[id];
         tokensChanged = true;
@@ -590,17 +692,25 @@ export async function dismissPendingRemoteClients(
     if (tokensChanged) {
       saveStoredTokens(localTokens);
     }
-  } catch (e) {}
+  } catch {}
 
-  // 4. Remove from Supabase public_clients AND public_tokens (crucial to avoid ghost reappearance)
+  // 4. Broadcast event immediately so every open UI view removes it without delay
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('remote_client_dismissed', {
+          detail: { clientIds: uniqueIds },
+        })
+      );
+    } catch {}
+  }
+
+  // 5. Remove from Supabase if configured (no-op on Cloudflare D1)
   if (isSupabaseConfigured()) {
     try {
-      for (const id of allIdsToDismiss) {
-        // Delete row in public_clients table
+      for (const id of uniqueIds) {
         await supabase.from('public_clients').delete().eq('id', id);
         await supabase.from('public_clients').delete().eq('token_cadastro', id);
-
-        // Clear client_data and delete from public_tokens table
         await supabase.from('public_tokens').update({ client_data: null }).eq('token', id);
         await supabase.from('public_tokens').delete().eq('token', id);
       }
@@ -609,22 +719,12 @@ export async function dismissPendingRemoteClients(
     }
   }
 
-  // 5. Notify Express server using getCloudApiUrl so APK & Desktop reach the cloud database properly
-  try {
-    const syncUrl = getCloudApiUrl('/api/public-clients/sync-done');
-    await fetch(syncUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, clientIds: allIdsToDismiss })
-    });
-  } catch (e) {}
+  // 6. Notify Cloudflare D1 / Express backend (persisting retry queue on failure)
+  await flushPendingDismissSync(userId, uniqueIds);
 
-  // 6. Broadcast event so UI across open views reacts immediately
-  if (typeof window !== 'undefined') {
-    try {
-      window.dispatchEvent(new CustomEvent('remote_client_dismissed', { 
-        detail: { clientIds: allIdsToDismiss } 
-      }));
-    } catch (e) {}
-  }
+  // Re-prune cache after server call in case anything overlapped
+  lastPendingClientsCache = lastPendingClientsCache.filter(
+    (item) => !isRemoteItemDismissed(item, collectDismissedSet())
+  );
+  lastPendingClientsTs = 0;
 }

@@ -1997,25 +1997,32 @@ app.post("/api/public-clients/sync-done", async (req, res) => {
     return res.status(400).json({ error: "clientIds é obrigatório" });
   }
 
+  const cleanIds = clientIds.map((v: any) => String(v || "").trim()).filter(Boolean);
+  if (cleanIds.length === 0) {
+    return res.json({ success: true });
+  }
+
   const clients = readPublicClients();
   for (const k of Object.keys(clients)) {
     if (Array.isArray(clients[k])) {
       clients[k] = clients[k].filter((c: any) => 
-        !clientIds.includes(c.id) && 
-        !clientIds.includes(c.token_cadastro) &&
-        !clientIds.includes(c.token)
+        !cleanIds.includes(String(c?.id || "").trim()) && 
+        !cleanIds.includes(String(c?.token_cadastro || "").trim()) &&
+        !cleanIds.includes(String(c?.token || "").trim())
       );
     }
   }
   writePublicClients(clients);
 
   const tokens = readPublicTokens();
-  for (const cid of clientIds) {
-    if (tokens[cid]) delete tokens[cid];
+  for (const cid of cleanIds) {
+    if (tokens[cid]) {
+      tokens[cid] = { ...tokens[cid], used: true, clientData: null, client_data: null };
+    }
     for (const tKey of Object.keys(tokens)) {
       const tItem = tokens[tKey];
       if (tItem?.client_data?.id === cid || tItem?.clientData?.id === cid || tKey === cid) {
-        delete tokens[tKey];
+        tokens[tKey] = { ...tItem, used: true, clientData: null, client_data: null };
       }
     }
   }

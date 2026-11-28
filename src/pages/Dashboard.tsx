@@ -130,7 +130,21 @@ export default function Dashboard() {
     const handleFeedUpdate = (e: any) => {
       setNotifFeed(Array.isArray(e?.detail) ? e.detail : getInAppNotificationFeed());
     };
-    const handleRemoteDismissed = () => {
+    const handleRemoteDismissed = (e: any) => {
+      const dismissedIds: string[] = Array.isArray(e?.detail?.clientIds) ? e.detail.clientIds : [];
+      if (dismissedIds.length > 0) {
+        const dismissedSet = new Set(dismissedIds.map((v) => String(v || '').trim()).filter(Boolean));
+        queryClient.setQueriesData({ queryKey: ['pendingRemote'] }, (old: any[] = []) =>
+          Array.isArray(old)
+            ? old.filter(
+                (item: any) =>
+                  !dismissedSet.has(String(item?.id || '').trim()) &&
+                  !dismissedSet.has(String(item?.token_cadastro || '').trim()) &&
+                  !dismissedSet.has(String(item?.token || '').trim())
+              )
+            : []
+        );
+      }
       queryClient.invalidateQueries({ queryKey: ['pendingRemote'] });
       refetchPendingRemote();
     };
@@ -410,8 +424,11 @@ export default function Dashboard() {
     setApprovingRemoteId(remoteClient.id);
     try {
       const { id: remoteId, created_at, ...cleanClient } = remoteClient;
-      const tokensToDismiss = [remoteId];
-      if (remoteClient.token_cadastro) tokensToDismiss.push(remoteClient.token_cadastro);
+      const tokensToDismiss = [remoteId, remoteClient.token_cadastro, remoteClient.token].filter(Boolean) as string[];
+      await queryClient.cancelQueries({ queryKey: ['pendingRemote'] });
+      queryClient.setQueriesData({ queryKey: ['pendingRemote'] }, (old: any[] = []) =>
+        Array.isArray(old) ? old.filter((item: any) => item?.id !== remoteId) : []
+      );
 
       await dismissPendingRemoteClients(user?.id || 'admin', [remoteId], tokensToDismiss);
       const created = await db.clients.create(cleanClient);

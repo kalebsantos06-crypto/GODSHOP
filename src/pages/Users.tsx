@@ -67,7 +67,22 @@ export default function UsersPage() {
 
   // Listen to remote_client_dismissed event
   React.useEffect(() => {
-    const handleDismissed = () => {
+    const handleDismissed = (e: any) => {
+      const dismissedIds: string[] = Array.isArray(e?.detail?.clientIds) ? e.detail.clientIds : [];
+      if (dismissedIds.length > 0) {
+        const dismissedSet = new Set(dismissedIds.map((v) => String(v || '').trim()).filter(Boolean));
+        const filterOut = (old: any[] = []) =>
+          Array.isArray(old)
+            ? old.filter(
+                (item: any) =>
+                  !dismissedSet.has(String(item?.id || '').trim()) &&
+                  !dismissedSet.has(String(item?.token_cadastro || '').trim()) &&
+                  !dismissedSet.has(String(item?.token || '').trim())
+              )
+            : [];
+        queryClient.setQueriesData({ queryKey: ['externalRegistrations'] }, filterOut);
+        queryClient.setQueriesData({ queryKey: ['pendingRemote'] }, filterOut);
+      }
       queryClient.invalidateQueries({ queryKey: ['externalRegistrations'] });
     };
     window.addEventListener('remote_client_dismissed', handleDismissed);
@@ -77,11 +92,10 @@ export default function UsersPage() {
   const approveExternalMutation = useMutation({
     mutationFn: async (remoteClient: any) => {
       const { id: remoteId, created_at, ...cleanClient } = remoteClient;
-      const tokens = [remoteId];
-      if (remoteClient.token_cadastro) tokens.push(remoteClient.token_cadastro);
+      const tokens = [remoteId, remoteClient.token_cadastro, remoteClient.token].filter(Boolean) as string[];
 
       try {
-        await dismissPendingRemoteClients(currentUser?.id || 'admin', [remoteId], tokens);
+        await dismissPendingRemoteClients(currentUser?.id || 'admin', remoteId ? [remoteId] : [], tokens);
         const created = await db.clients.create(cleanClient);
         if (created?.id) {
           const localCreated: string[] = JSON.parse(sessionStorage.getItem('godshop_local_created_client_ids') || '[]');
@@ -92,11 +106,24 @@ export default function UsersPage() {
       }
     },
     onMutate: async (remoteClient: any) => {
-      const targetId = remoteClient?.id;
-      const targetToken = remoteClient?.token_cadastro;
-      queryClient.setQueryData(['externalRegistrations', currentUser?.id], (old: any[] = []) =>
-        old.filter((item: any) => item.id !== targetId && item.token_cadastro !== targetId && item.token_cadastro !== targetToken)
+      await queryClient.cancelQueries({ queryKey: ['externalRegistrations'] });
+      await queryClient.cancelQueries({ queryKey: ['pendingRemote'] });
+      const ids = new Set(
+        [remoteClient?.id, remoteClient?.token_cadastro, remoteClient?.token]
+          .map((v) => String(v || '').trim())
+          .filter(Boolean)
       );
+      const filterOut = (old: any[] = []) =>
+        Array.isArray(old)
+          ? old.filter(
+              (item: any) =>
+                !ids.has(String(item?.id || '').trim()) &&
+                !ids.has(String(item?.token_cadastro || '').trim()) &&
+                !ids.has(String(item?.token || '').trim())
+            )
+          : [];
+      queryClient.setQueriesData({ queryKey: ['externalRegistrations'] }, filterOut);
+      queryClient.setQueriesData({ queryKey: ['pendingRemote'] }, filterOut);
     },
     onSuccess: (_data, remoteClient) => {
       queryClient.invalidateQueries({ queryKey: ['clients'] });
@@ -124,17 +151,30 @@ export default function UsersPage() {
 
   const rejectExternalMutation = useMutation({
     mutationFn: async (remoteClient: any) => {
-      const remoteId = remoteClient.id;
-      const tokens = [remoteId];
-      if (remoteClient.token_cadastro) tokens.push(remoteClient.token_cadastro);
+      const remoteId = remoteClient?.id;
+      const tokens = [remoteId, remoteClient?.token_cadastro, remoteClient?.token].filter(Boolean) as string[];
 
-      await dismissPendingRemoteClients(currentUser?.id || 'admin', [remoteId], tokens);
+      await dismissPendingRemoteClients(currentUser?.id || 'admin', remoteId ? [remoteId] : [], tokens);
     },
     onMutate: async (remoteClient: any) => {
-      const targetId = remoteClient?.id;
-      queryClient.setQueryData(['externalRegistrations', currentUser?.id], (old: any[] = []) =>
-        old.filter((item: any) => item.id !== targetId && item.token_cadastro !== targetId)
+      await queryClient.cancelQueries({ queryKey: ['externalRegistrations'] });
+      await queryClient.cancelQueries({ queryKey: ['pendingRemote'] });
+      const ids = new Set(
+        [remoteClient?.id, remoteClient?.token_cadastro, remoteClient?.token]
+          .map((v) => String(v || '').trim())
+          .filter(Boolean)
       );
+      const filterOut = (old: any[] = []) =>
+        Array.isArray(old)
+          ? old.filter(
+              (item: any) =>
+                !ids.has(String(item?.id || '').trim()) &&
+                !ids.has(String(item?.token_cadastro || '').trim()) &&
+                !ids.has(String(item?.token || '').trim())
+            )
+          : [];
+      queryClient.setQueriesData({ queryKey: ['externalRegistrations'] }, filterOut);
+      queryClient.setQueriesData({ queryKey: ['pendingRemote'] }, filterOut);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['pendingRemote'] });
