@@ -276,3 +276,9 @@
   width: 0 !important;
   height: 0 !important;
 }
+
+/* Skips off-screen layout/paint cost on long mobile & desktop card grids */
+.perf-list-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}

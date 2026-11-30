@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { copyToClipboard } from '../utils/url';
 import { supabase } from '../lib/supabase';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -7,7 +7,7 @@ import { formatBRL } from '../lib/formatCurrency';
 import { 
   Plus, FileText, Filter, Edit2, Trash2, CheckCircle2, Clock, CreditCard, 
   Calendar, DollarSign, MessageSquare, Copy, Check, ExternalLink, RefreshCw, 
-  FileCheck, ShoppingCart, Smartphone, Gamepad2, Gift, Tag, History, CheckSquare, Wrench, Package
+  FileCheck, ShoppingCart, Smartphone, Gamepad2, Gift, Tag, History, CheckSquare, Wrench, Package, Search
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { format, isWithinInterval, startOfDay, endOfDay, addDays, addMonths } from 'date-fns';
@@ -18,8 +18,15 @@ import { Link } from 'react-router-dom';
 import ConfirmationModal from '../components/ui/ConfirmationModal';
 import WhatsAppStatusModal from '../components/WhatsAppStatusModal';
 import QuitacaoModal from '../components/QuitacaoModal';
+import BillingChargeModal from '../components/BillingChargeModal';
 import { WhatsAppStatusType } from '../lib/whatsappUtils';
-import { Console, PromissoryMode } from '../types';
+import { Console, InstallmentBillingCalculation, PromissoryMode } from '../types';
+import {
+  calculateInstallmentCharge,
+  getBillingConfig,
+  resolveSaleProductName,
+} from '../services/billingService';
+import { useAuth } from '../types/AuthContext';
 import {
   buildPromissoryBundle,
   checkFormalizationIntegrity,
@@ -28,13 +35,23 @@ import {
 } from '../lib/promissoryNote';
 import { cn } from '../lib/utils';
 import { safeSetLocalStorage } from '../utils/imageStorageUtils';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { buildSearchIndex, filterIndexedItems } from '../lib/searchIndex';
+import { getCachedLocalJson } from '../services/smartCache';
 
 export default function Sales() {
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const isSubmittingRef = useRef(false);
+  const [chargeModalOpen, setChargeModalOpen] = useState(false);
+  const [selectedChargeCalc, setSelectedChargeCalc] = useState<InstallmentBillingCalculation | null>(null);
   const [isAdding, setIsAdding] = useState(false);
   const [editingSale, setEditingSale] = useState<any>(null);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [salesSearchTerm, setSalesSearchTerm] = useState('');
+  const debouncedSalesSearch = useDebouncedValue(salesSearchTerm, 250);
+  const [visibleSalesLimit, setVisibleSalesLimit] = useState(40);
   const [tempPrice, setTempPrice] = useState<number>(0);
   const [tempDownPayment, setTempDownPayment] = useState<number>(0);
   const [tempInstallments, setTempInstallments] = useState<number>(1);
@@ -124,6 +141,11 @@ export default function Sales() {
   const { data: products = [] } = useQuery({
     queryKey: ['products'],
     queryFn: () => db.products.list(),
+  });
+
+  const { data: collectionSnapshots = [] } = useQuery({
+    queryKey: ['collection_snapshots'],
+    queryFn: () => db.collection_snapshots.list(),
   });
 
   // Robust parser for sale items supporting arrays, JSON strings, or nulls
@@ -413,6 +435,9 @@ export default function Sales() {
     onError: (error: any) => {
       console.error('Erro ao registrar venda:', error);
       toast.error(`Erro ao registrar venda: ${error.message || 'Erro desconhecido'}`);
+    },
+    onSettled: () => {
+      isSubmittingRef.current = false;
     }
   });
 
@@ -438,6 +463,9 @@ export default function Sales() {
     onError: (error: any) => {
       console.error('Erro ao atualizar venda:', error);
       toast.error(`Erro ao atualizar venda: ${error.message || 'Erro desconhecido'}`);
+    },
+    onSettled: () => {
+      isSubmittingRef.current = false;
     }
   });
 
@@ -645,10 +673,12 @@ export default function Sales() {
 
   const handleAdd = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSubmittingRef.current || addMutation.isPending) return;
     if (cartItems.length === 0) {
       toast.error('Adicione pelo menos um produto ao carrinho.');
       return;
     }
+    isSubmittingRef.current = true;
     const formData = new FormData(e.currentTarget);
     const firstIphone = cartItems.find(i => i.type === 'iphone')?.id;
     const firstConsole = cartItems.find(i => i.type === 'console')?.id;
@@ -660,6 +690,7 @@ export default function Sales() {
 
     if (isCreatingNewClient) {
       if (!newClientName.trim()) {
+        isSubmittingRef.current = false;
         toast.error('Por favor, informe o nome do novo cliente.');
         return;
       }
@@ -675,6 +706,7 @@ export default function Sales() {
         queryClient.invalidateQueries({ queryKey: ['clients'] });
         toast.success(`Cliente "${created.name}" cadastrado e vinculado com sucesso!`);
       } catch (err: any) {
+        isSubmittingRef.current = false;
         toast.error('Erro ao cadastrar novo cliente: ' + (err.message || 'Erro desconhecido'));
         return;
       }
@@ -692,6 +724,7 @@ export default function Sales() {
       payment_method: paymentMethodVal,
     });
     if (eligibilityCheck.validationErrors.length > 0) {
+      isSubmittingRef.current = false;
       toast.error(eligibilityCheck.validationErrors[0]);
       return;
     }
@@ -726,7 +759,8 @@ export default function Sales() {
 
   const handleUpdate = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!editingSale) return;
+    if (!editingSale || isSubmittingRef.current || updateMutation.isPending) return;
+    isSubmittingRef.current = true;
     const formData = new FormData(e.currentTarget);
     const firstIphone = cartItems.find(i => i.type === 'iphone')?.id;
     const firstConsole = cartItems.find(i => i.type === 'console')?.id;
@@ -742,6 +776,7 @@ export default function Sales() {
 
     if (isCreatingNewClient) {
       if (!newClientName.trim()) {
+        isSubmittingRef.current = false;
         toast.error('Por favor, informe o nome do novo cliente.');
         return;
       }
@@ -757,6 +792,7 @@ export default function Sales() {
         queryClient.invalidateQueries({ queryKey: ['clients'] });
         toast.success(`Cliente "${created.name}" cadastrado e vinculado com sucesso!`);
       } catch (err: any) {
+        isSubmittingRef.current = false;
         toast.error('Erro ao cadastrar novo cliente: ' + (err.message || 'Erro desconhecido'));
         return;
       }
@@ -803,6 +839,7 @@ export default function Sales() {
       payment_method: paymentMethodVal,
     });
     if (eligibilityCheck.validationErrors.length > 0) {
+      isSubmittingRef.current = false;
       toast.error(eligibilityCheck.validationErrors[0]);
       return;
     }
@@ -859,19 +896,79 @@ export default function Sales() {
     });
   };
 
-  const availableIphones = iphones.filter(i => i.status !== 'vendido' && (!cartItems.some(ci => ci.id === i.id)));
-  const availableConsoles = consoles.filter(c => c.status !== 'vendido' && (!cartItems.some(ci => ci.id === c.id)));
-  const availableGifts = gifts.filter(g => g.status !== 'vendido' && (!cartItems.some(ci => ci.id === g.id)));
-  const availableProducts = products.filter(p => p.status !== 'vendido' && (p.stock_quantity ?? 1) > 0 && (!cartItems.some(ci => ci.id === p.id)));
+  const iphonesById = useMemo(() => new Map((iphones || []).map(i => [i.id, i])), [iphones]);
+  const consolesById = useMemo(() => new Map((consoles || []).map(c => [c.id, c])), [consoles]);
+  const productsById = useMemo(() => new Map((products || []).map(p => [p.id, p])), [products]);
+  const clientsById = useMemo(() => new Map((clients || []).map(c => [c.id, c])), [clients]);
 
-  const filteredSales = sales.filter(sale => {
-    if (!startDate || !endDate) return true;
-    const date = parseLocalDate(sale.sale_date);
-    return isWithinInterval(date, {
-      start: startOfDay(parseLocalDate(startDate)),
-      end: endOfDay(parseLocalDate(endDate))
+  const cartIdSet = useMemo(() => new Set(cartItems.map(ci => ci.id)), [cartItems]);
+  const availableIphones = useMemo(
+    () => iphones.filter(i => i.status !== 'vendido' && !cartIdSet.has(i.id)),
+    [iphones, cartIdSet]
+  );
+  const availableConsoles = useMemo(
+    () => consoles.filter(c => c.status !== 'vendido' && !cartIdSet.has(c.id)),
+    [consoles, cartIdSet]
+  );
+  const availableGifts = useMemo(
+    () => gifts.filter(g => g.status !== 'vendido' && !cartIdSet.has(g.id)),
+    [gifts, cartIdSet]
+  );
+  const availableProducts = useMemo(
+    () => products.filter(p => p.status !== 'vendido' && (p.stock_quantity ?? 1) > 0 && !cartIdSet.has(p.id)),
+    [products, cartIdSet]
+  );
+
+  const { signedCount, pendingCount } = useMemo(() => {
+    let signed = 0;
+    for (const s of sales) {
+      if (s.signature_data || s.signed_at) signed++;
+    }
+    return { signedCount: signed, pendingCount: sales.length - signed };
+  }, [sales]);
+
+  const indexedSales = useMemo(
+    () =>
+      buildSearchIndex(
+        sales,
+        (sale) => {
+          const c = sale.client_id ? clientsById.get(sale.client_id) : undefined;
+          return [
+            c?.name || sale.client_name,
+            sale.item_name,
+            sale.payment_method,
+            sale.warranty_term_id,
+          ];
+        },
+        (sale) => {
+          const c = sale.client_id ? clientsById.get(sale.client_id) : undefined;
+          return [c?.cpf || sale.client_cpf, c?.phone || sale.client_phone];
+        }
+      ),
+    [sales, clientsById]
+  );
+
+  const filteredSales = useMemo(() => {
+    const searchMatched = debouncedSalesSearch.trim()
+      ? filterIndexedItems(indexedSales, debouncedSalesSearch)
+      : sales;
+    if (!startDate || !endDate) return searchMatched;
+    const rangeStart = startOfDay(parseLocalDate(startDate));
+    const rangeEnd = endOfDay(parseLocalDate(endDate));
+    return searchMatched.filter((sale) => {
+      const date = parseLocalDate(sale.sale_date);
+      return isWithinInterval(date, { start: rangeStart, end: rangeEnd });
     });
-  });
+  }, [indexedSales, sales, debouncedSalesSearch, startDate, endDate]);
+
+  useEffect(() => {
+    setVisibleSalesLimit(40);
+  }, [debouncedSalesSearch, startDate, endDate]);
+
+  const visibleSales = useMemo(
+    () => filteredSales.slice(0, visibleSalesLimit),
+    [filteredSales, visibleSalesLimit]
+  );
 
   if (isLoading) return <div>Carregando...</div>;
 
@@ -892,10 +989,10 @@ export default function Sales() {
           <p className="text-muted-foreground text-sm mt-1">Registre e acompanhe suas vendas</p>
           <div className="flex gap-2 mt-2">
             <span className="text-[10px] font-bold bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded flex items-center gap-1">
-              <CheckCircle2 className="h-2.5 w-2.5" /> {sales.filter(s => s.signature_data || s.signed_at).length} Assinadas
+              <CheckCircle2 className="h-2.5 w-2.5" /> {signedCount} Assinadas
             </span>
             <span className="text-[10px] font-bold bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded flex items-center gap-1">
-              <Clock className="h-2.5 w-2.5" /> {sales.filter(s => !s.signature_data && !s.signed_at).length} Pendentes
+              <Clock className="h-2.5 w-2.5" /> {pendingCount} Pendentes
             </span>
           </div>
         </div>
@@ -1613,10 +1710,12 @@ export default function Sales() {
               </button>
               <button 
                 type="submit" 
-                disabled={cartItems.length === 0}
+                disabled={cartItems.length === 0 || addMutation.isPending || updateMutation.isPending}
                 className="bg-primary hover:bg-primary/90 disabled:opacity-50 text-primary-foreground px-5 py-2 rounded-md font-bold transition cursor-pointer shadow"
               >
-                {editingSale ? 'Atualizar Venda' : 'Confirmar Venda'}
+                {addMutation.isPending || updateMutation.isPending
+                  ? 'Salvando...'
+                  : (editingSale ? 'Atualizar Venda' : 'Confirmar Venda')}
               </button>
             </div>
           </form>
@@ -1624,30 +1723,42 @@ export default function Sales() {
       )}
 
       <div className="bg-card border rounded-xl shadow-sm p-4">
-        <div className="flex items-center gap-4 mb-4">
-          <Filter className="h-5 w-5 text-muted-foreground" />
-          <div className="flex items-center gap-2">
-            <input 
-              type="date" 
-              className="p-2 border rounded-md text-sm"
-              value={startDate}
-              onChange={e => setStartDate(e.target.value)}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+          <div className="flex items-center gap-3 flex-wrap">
+            <Filter className="h-5 w-5 text-muted-foreground shrink-0" />
+            <div className="flex items-center gap-2">
+              <input 
+                type="date" 
+                className="p-2 border rounded-md text-sm"
+                value={startDate}
+                onChange={e => setStartDate(e.target.value)}
+              />
+              <span className="text-muted-foreground">até</span>
+              <input 
+                type="date" 
+                className="p-2 border rounded-md text-sm"
+                value={endDate}
+                onChange={e => setEndDate(e.target.value)}
+              />
+              {(startDate || endDate) && (
+                <button 
+                  onClick={() => { setStartDate(''); setEndDate(''); }}
+                  className="text-sm text-destructive hover:underline ml-2"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="relative w-full sm:w-64">
+            <Search className="h-4 w-4 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={salesSearchTerm}
+              onChange={(e) => setSalesSearchTerm(e.target.value)}
+              placeholder="Buscar cliente, aparelho ou CPF..."
+              className="w-full pl-8 pr-3 py-2 border rounded-md text-sm bg-background"
             />
-            <span className="text-muted-foreground">até</span>
-            <input 
-              type="date" 
-              className="p-2 border rounded-md text-sm"
-              value={endDate}
-              onChange={e => setEndDate(e.target.value)}
-            />
-            {(startDate || endDate) && (
-              <button 
-                onClick={() => { setStartDate(''); setEndDate(''); }}
-                className="text-sm text-destructive hover:underline ml-2"
-              >
-                Limpar
-              </button>
-            )}
           </div>
         </div>
 
@@ -1665,18 +1776,18 @@ export default function Sales() {
               </tr>
             </thead>
             <tbody className="divide-y">
-              {filteredSales.map((sale) => {
+              {visibleSales.map((sale) => {
                 const client = getSaleClient(sale, clients);
-                const iphone = iphones.find(i => i.id === sale.iphone_id) || (
+                const iphone = (sale.iphone_id ? iphonesById.get(sale.iphone_id) : undefined) || (
                   (sale.id === '7ab8846f-1d26-4591-908c-b8fa6742edfb' || (client?.name || sale.client_name || '').toLowerCase().includes('paula'))
-                    ? iphones.find(i => i.id === '089025de-e939-432c-8204-29f95ed02821' || i.model?.toLowerCase().includes('poco x6'))
+                    ? (iphonesById.get('089025de-e939-432c-8204-29f95ed02821') || iphones.find(i => i.model?.toLowerCase().includes('poco x6')))
                     : (
                       (sale.id === 'd9d66639-2db6-4991-9074-39d019d80097' || ((client?.name || sale.client_name || '').toLowerCase().includes('yuri') && Number(sale.sell_price) === 1950))
-                        ? iphones.find(i => i.id === '6a34a484-559e-47ea-b9b7-bf3d5819f81b' || i.model?.toLowerCase().includes('moto g86'))
+                        ? (iphonesById.get('6a34a484-559e-47ea-b9b7-bf3d5819f81b') || iphones.find(i => i.model?.toLowerCase().includes('moto g86')))
                         : undefined
                     )
                 );
-                const consoleObj = consoles.find(c => c.id === sale.console_id);
+                const consoleObj = sale.console_id ? consolesById.get(sale.console_id) : undefined;
                 const profit = db.getProfit(sale, iphones, consoles, products);
                 const remaining = sale.sell_price - (sale.down_payment || 0);
 
@@ -1699,14 +1810,10 @@ export default function Sales() {
                 }
                 
                 if (!hasCustomPayments) {
-                  const storedPaymentsStr = localStorage.getItem(`inst_payments_${sale.id}`);
-                  if (storedPaymentsStr) {
-                    try {
-                      customPayments = JSON.parse(storedPaymentsStr) as Record<number, number>;
-                      hasCustomPayments = true;
-                    } catch (e) {
-                      window.console.error(e);
-                    }
+                  const cachedStored = getCachedLocalJson<Record<number, number> | null>(`inst_payments_${sale.id}`, null);
+                  if (cachedStored && typeof cachedStored === 'object') {
+                    customPayments = cachedStored;
+                    hasCustomPayments = true;
                   }
                 }
                 
@@ -2193,6 +2300,17 @@ export default function Sales() {
             </tbody>
           </table>
         </div>
+        {filteredSales.length > visibleSales.length && (
+          <div className="pt-4 mt-2 border-t flex items-center justify-center">
+            <button
+              type="button"
+              onClick={() => setVisibleSalesLimit((prev) => prev + 40)}
+              className="px-4 py-2 rounded-lg border bg-background hover:bg-muted text-xs font-semibold transition cursor-pointer"
+            >
+              Carregar mais vendas ({filteredSales.length - visibleSales.length} restantes)
+            </button>
+          </div>
+        )}
       </div>
 
       <ConfirmationModal
@@ -2450,104 +2568,167 @@ export default function Sales() {
                       </button>
                     </div>
                     {(() => {
+                      const billingConfig = getBillingConfig();
+                      const resolvedName = resolveSaleProductName(sale, iphones, consoles, products);
                       const calculatedList = getCalculatedInstallments(sale, customInstallmentPayments);
                       return calculatedList.map((inst) => {
                         const dueDate = inst.dueDate;
                         const paidValue = inst.paidAmount;
                         const expectedValue = inst.expectedAmount;
                         const isFullyPaid = inst.status === 'fully_paid';
+                        const instCalc = calculateInstallmentCharge(
+                          sale,
+                          inst,
+                          client,
+                          resolvedName,
+                          billingConfig,
+                          collectionSnapshots
+                        );
+                        const isOverdueInst =
+                          !isFullyPaid &&
+                          (instCalc.status === 'overdue' || instCalc.status === 'prolonged_overdue');
+                        const isToleranceInst = !isFullyPaid && instCalc.status === 'within_tolerance';
                         
                         return (
                           <div 
                             key={inst.index} 
-                            className={`flex flex-col sm:flex-row sm:items-center sm:justify-between p-3 border rounded-xl gap-2 transition-all ${
+                            className={`flex flex-col p-3 border rounded-xl gap-2 transition-all ${
                               isFullyPaid 
-                                ? 'bg-emerald-50/40 border-emerald-200 text-emerald-900 shadow-sm' 
-                                : 'bg-card border-border hover:bg-muted/50 text-foreground'
+                                ? 'bg-emerald-50/40 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/40 text-emerald-900 dark:text-emerald-100 shadow-sm' 
+                                : isOverdueInst
+                                  ? 'bg-red-500/[0.06] border-red-500/40 text-foreground'
+                                  : isToleranceInst
+                                    ? 'bg-amber-500/[0.06] border-amber-500/35 text-foreground'
+                                    : 'bg-card border-border hover:bg-muted/50 text-foreground'
                             }`}
                           >
-                            <div className="flex items-center gap-3">
-                              <input 
-                                type="checkbox"
-                                checked={isFullyPaid}
-                                onChange={(e) => {
-                                  setCustomInstallmentPayments(prev => {
-                                    const next = { ...prev };
-                                    if (e.target.checked) {
-                                      next[inst.index] = Number(expectedValue.toFixed(2));
-                                    } else {
-                                      next[inst.index] = 0;
-                                    }
-                                    return next;
-                                  });
-                                }}
-                                className="rounded text-emerald-600 focus:ring-emerald-500 border-muted h-4 w-4 cursor-pointer"
-                              />
-                              <div className="flex flex-col">
-                                <span className="font-semibold text-xs flex items-center gap-1.5">
-                                  {inst.index}ª Parcela 
-                                  {inst.index > totalInst && (
-                                    <span className="text-[9px] text-amber-600 font-bold bg-amber-50 dark:bg-amber-950/20 px-1.5 py-0.5 rounded border border-amber-200 dark:border-amber-900">
-                                      Adicionada
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                              <div className="flex items-center gap-3">
+                                <input 
+                                  type="checkbox"
+                                  checked={isFullyPaid}
+                                  onChange={(e) => {
+                                    setCustomInstallmentPayments(prev => {
+                                      const next = { ...prev };
+                                      if (e.target.checked) {
+                                        next[inst.index] = Number(expectedValue.toFixed(2));
+                                      } else {
+                                        next[inst.index] = 0;
+                                      }
+                                      return next;
+                                    });
+                                  }}
+                                  className="rounded text-emerald-600 focus:ring-emerald-500 border-muted h-4 w-4 cursor-pointer"
+                                />
+                                <div className="flex flex-col">
+                                  <span className="font-semibold text-xs flex items-center gap-1.5 flex-wrap">
+                                    {inst.index}ª Parcela 
+                                    {isOverdueInst && (
+                                      <span className="text-[10px] font-bold text-red-700 dark:text-red-300 bg-red-500/15 px-1.5 py-0.5 rounded border border-red-500/30">
+                                        {instCalc.daysOverdue}d atraso
+                                      </span>
+                                    )}
+                                    {isToleranceInst && (
+                                      <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 bg-amber-500/15 px-1.5 py-0.5 rounded border border-amber-500/30">
+                                        Tolerância ({instCalc.daysOverdue}/{instCalc.toleranceDays}d)
+                                      </span>
+                                    )}
+                                    {inst.index > totalInst && (
+                                      <span className="text-[9px] text-amber-600 font-bold bg-amber-50 dark:bg-amber-950/20 px-1.5 py-0.5 rounded border border-amber-200 dark:border-amber-900">
+                                        Adicionada
+                                      </span>
+                                    )}
+                                    {inst.index > totalInst && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setCustomInstallmentPayments(prev => {
+                                            const next = { ...prev };
+                                            delete next[inst.index];
+                                            return next;
+                                          });
+                                          toast.info(`Parcela ${inst.index} removida.`);
+                                        }}
+                                        className="p-0.5 text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 rounded transition-colors"
+                                        title={`Remover ${inst.index}ª parcela`}
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                      </button>
+                                    )}
+                                  </span>
+                                  <span className="text-[10px] text-muted-foreground flex items-center gap-1">
+                                    <Calendar className="h-3 w-3" /> Vencimento: {format(dueDate, 'dd/MM/yyyy')}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="flex items-center justify-between sm:justify-end gap-3 self-end sm:self-center">
+                                <div className="flex flex-col items-end">
+                                  <span className="text-[9px] text-muted-foreground">
+                                    Original: {formatBRL(fromCents(baseDistCents[inst.index - 1] ?? baseDistCents[baseDistCents.length - 1] ?? 0))}
+                                  </span>
+                                  <div className="flex items-center gap-1 mt-0.5">
+                                    <span className="text-[11px] font-semibold text-muted-foreground">Pago: R$</span>
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0"
+                                      value={customInstallmentPayments[inst.index] !== undefined ? customInstallmentPayments[inst.index] : 0}
+                                      onChange={(e) => {
+                                        const val = parseFloat(e.target.value);
+                                        setCustomInstallmentPayments(prev => ({
+                                          ...prev,
+                                          [inst.index]: isNaN(val) ? 0 : val
+                                        }));
+                                      }}
+                                      className="w-20 px-1.5 py-0.5 text-right font-mono text-xs font-bold border rounded bg-background focus:ring-1 focus:ring-emerald-500 focus:outline-none text-foreground"
+                                    />
+                                  </div>
+                                  <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-semibold mt-1 flex items-center gap-1 ${
+                                    isFullyPaid 
+                                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200' 
+                                      : isOverdueInst
+                                        ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                                        : 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200'
+                                  }`}>
+                                    {isFullyPaid ? <Check className="h-2.5 w-2.5" /> : <Clock className="h-2.5 w-2.5" />}
+                                    {isFullyPaid 
+                                      ? `Quitada e Paga (${formatBRL(paidValue)})` 
+                                      : instCalc.chargesApplied
+                                        ? `Atualizado: ${formatBRL(instCalc.updatedTotal)}`
+                                        : `Pendente (${formatBRL(expectedValue)})`}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            {!isFullyPaid && (instCalc.daysOverdue > 0 || instCalc.status === 'due_today') && (
+                              <div className="pt-2 border-t border-border/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                <div className="text-muted-foreground font-mono tabular-nums">
+                                  {instCalc.chargesApplied ? (
+                                    <span>
+                                      Multa {formatBRL(instCalc.lateFeeAmount)} + Juros {formatBRL(instCalc.dailyInterestAmount)} ({instCalc.chargeableDays}d) · Total <strong className="text-foreground">{formatBRL(instCalc.updatedTotal)}</strong>
+                                    </span>
+                                  ) : (
+                                    <span>
+                                      {instCalc.status === 'within_tolerance'
+                                        ? `Em tolerância (${instCalc.daysOverdue}/${instCalc.toleranceDays}d) · Sem encargos`
+                                        : 'Vence hoje · Sem encargos'}
                                     </span>
                                   )}
-                                  {inst.index > totalInst && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setCustomInstallmentPayments(prev => {
-                                          const next = { ...prev };
-                                          delete next[inst.index];
-                                          return next;
-                                        });
-                                        toast.info(`Parcela ${inst.index} removida.`);
-                                      }}
-                                      className="p-0.5 text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/40 rounded transition-colors"
-                                      title={`Remover ${inst.index}ª parcela`}
-                                    >
-                                      <Trash2 className="h-3 w-3" />
-                                    </button>
-                                  )}
-                                </span>
-                                <span className="text-[10px] text-muted-foreground flex items-center gap-1">
-                                  <Calendar className="h-3 w-3" /> Vencimento: {format(dueDate, 'dd/MM/yyyy')}
-                                </span>
-                              </div>
-                            </div>
-                            <div className="flex items-center justify-between sm:justify-end gap-3 self-end sm:self-center">
-                              <div className="flex flex-col items-end">
-                                <span className="text-[9px] text-muted-foreground">
-                                  Original: {formatBRL(fromCents(baseDistCents[inst.index - 1] ?? baseDistCents[baseDistCents.length - 1] ?? 0))}
-                                </span>
-                                <div className="flex items-center gap-1 mt-0.5">
-                                  <span className="text-[11px] font-semibold text-muted-foreground">Pago: R$</span>
-                                  <input
-                                    type="number"
-                                    step="0.01"
-                                    min="0"
-                                    value={customInstallmentPayments[inst.index] !== undefined ? customInstallmentPayments[inst.index] : 0}
-                                    onChange={(e) => {
-                                      const val = parseFloat(e.target.value);
-                                      setCustomInstallmentPayments(prev => ({
-                                        ...prev,
-                                        [inst.index]: isNaN(val) ? 0 : val
-                                      }));
-                                    }}
-                                    className="w-20 px-1.5 py-0.5 text-right font-mono text-xs font-bold border rounded bg-background focus:ring-1 focus:ring-emerald-500 focus:outline-none text-foreground"
-                                  />
                                 </div>
-                                <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-semibold mt-1 flex items-center gap-1 ${
-                                  isFullyPaid 
-                                    ? 'bg-emerald-100 text-emerald-800' 
-                                    : 'bg-amber-100 text-amber-800'
-                                }`}>
-                                  {isFullyPaid ? <Check className="h-2.5 w-2.5" /> : <Clock className="h-2.5 w-2.5" />}
-                                  {isFullyPaid 
-                                    ? `Quitada e Paga (${formatBRL(paidValue)})` 
-                                    : `Pendente (${formatBRL(expectedValue)})`}
-                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedChargeCalc(instCalc);
+                                    setChargeModalOpen(true);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer shrink-0 shadow-sm"
+                                >
+                                  <MessageSquare className="h-3 w-3" />
+                                  <span>Cobrar pelo WhatsApp</span>
+                                </button>
                               </div>
-                            </div>
+                            )}
                           </div>
                         );
                       });
@@ -2605,13 +2786,60 @@ export default function Sales() {
                 <button 
                   type="button" 
                   disabled={updateInstallmentsMutation.isPending}
-                  onClick={() => {
+                  onClick={async () => {
                     // Save custom payment data to localStorage
                     localStorage.setItem(`inst_payments_${sale.id}`, JSON.stringify(customInstallmentPayments));
                     
                     // Count how many are fully paid using the smart calculated schedule
                     const calculated = getCalculatedInstallments(sale, customInstallmentPayments);
                     const countPaid = calculated.filter(inst => inst.status === 'fully_paid').length;
+
+                    // Freeze charge snapshots cleanly for installments marked paid (stops daily interest without altering original values)
+                    try {
+                      const cfg = getBillingConfig();
+                      const resName = resolveSaleProductName(sale, iphones, consoles, products);
+                      const nowIso = new Date().toISOString();
+                      const adminName = user?.name || user?.email || 'Administrador';
+                      for (const inst of calculated) {
+                        if (inst.status === 'fully_paid') {
+                          const existingSnap = collectionSnapshots.find(
+                            (s: any) => s.sale_id === sale.id && Number(s.installment_index) === inst.index
+                          );
+                          if (!existingSnap || !existingSnap.frozen) {
+                            const prevCalc = calculateInstallmentCharge(
+                              sale,
+                              { ...inst, status: 'pending', expectedAmount: inst.expectedAmount || inst.paidAmount },
+                              client,
+                              resName,
+                              cfg,
+                              collectionSnapshots
+                            );
+                            await db.collection_snapshots.upsert({
+                              id: `${sale.id}_inst_${inst.index}`,
+                              sale_id: sale.id,
+                              installment_index: inst.index,
+                              due_date: prevCalc.dueDate,
+                              original_amount: prevCalc.originalAmount,
+                              paid_amount: inst.paidAmount,
+                              late_fee_applied: prevCalc.lateFeeAmount,
+                              interest_applied: prevCalc.dailyInterestAmount,
+                              total_charged: prevCalc.updatedTotal,
+                              days_overdue_at_freeze: prevCalc.daysOverdue,
+                              tolerance_days_applied: cfg.toleranceDays,
+                              late_fee_percent_applied: prevCalc.lateFeePercentApplied,
+                              daily_interest_percent_applied: prevCalc.dailyInterestRateApplied,
+                              frozen: true,
+                              frozen_reason: 'payment_confirmed',
+                              frozen_at: nowIso,
+                              payment_confirmed_by: adminName,
+                            });
+                          }
+                        }
+                      }
+                      queryClient.invalidateQueries({ queryKey: ['collection_snapshots'] });
+                    } catch {
+                      // Non-blocking snapshot freeze
+                    }
                     
                     updateInstallmentsMutation.mutate({ 
                       id: sale.id, 
@@ -2651,6 +2879,26 @@ export default function Sales() {
         iphone={quitacaoData?.iphone}
         consoleObj={quitacaoData?.consoleObj}
         productName={quitacaoData?.productName}
+      />
+
+      {/* MODAL DE COBRANÇA INTELIGENTE E JUROS DIÁRIOS WHATSAPP */}
+      <BillingChargeModal
+        isOpen={chargeModalOpen}
+        onClose={() => {
+          setChargeModalOpen(false);
+          setSelectedChargeCalc(null);
+        }}
+        calculation={selectedChargeCalc}
+        onPaymentConfirmed={() => {
+          if (selectedSaleForInstallments && selectedChargeCalc) {
+            const raw = localStorage.getItem(`inst_payments_${selectedSaleForInstallments.id}`);
+            if (raw) {
+              try {
+                setCustomInstallmentPayments(JSON.parse(raw));
+              } catch {}
+            }
+          }
+        }}
       />
 
       {/* MODAL DE HISTÓRICO DE GARANTIA */}

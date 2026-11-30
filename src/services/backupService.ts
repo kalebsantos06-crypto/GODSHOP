@@ -27,6 +27,9 @@ export interface BackupData {
     notes?: any[];
     note_checklist_items?: any[];
     note_audio?: any[];
+    warranty_history?: any[];
+    collection_history?: any[];
+    collection_snapshots?: any[];
     custom_payments?: Record<string, string>;
     store_settings?: Record<string, string>;
   };
@@ -36,7 +39,8 @@ const ALL_BACKUP_TABLES = [
   'suppliers', 'clients', 'iphones', 'consoles', 'prices', 'sales',
   'purchases', 'products', 'product_units', 'fiscal_documents', 'fiscal_configs',
   'gifts', 'gift_purchases', 'gift_dispatches', 'accessory_sales', 'product_photos',
-  'notes', 'note_checklist_items', 'note_audio'
+  'notes', 'note_checklist_items', 'note_audio', 'warranty_history',
+  'collection_history', 'collection_snapshots'
 ];
 
 const STORE_SETTINGS_KEYS = [
@@ -59,6 +63,8 @@ const STORE_SETTINGS_KEYS = [
   'auto_attendant_name',
   'auto_store_phone',
   'auto_pix_info',
+  'godshop_billing_config',
+  'godshop_billing_templates',
   'app_theme',
   'app_logo',
   'app_background'

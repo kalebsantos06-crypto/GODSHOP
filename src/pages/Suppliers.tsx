@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { db } from '../services/db';
 import { Plus, Trash2, Building2, Edit2 } from 'lucide-react';
@@ -20,6 +20,16 @@ export default function Suppliers() {
     queryKey: ['iphones'],
     queryFn: () => db.iphones.list(),
   });
+
+  const suppliedCountBySupplierId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of iphones) {
+      if (item?.supplier_id) {
+        counts.set(item.supplier_id, (counts.get(item.supplier_id) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [iphones]);
 
   const addMutation = useMutation({
     mutationFn: (newSupplier: any) => db.suppliers.create(newSupplier),
@@ -118,8 +128,14 @@ export default function Suppliers() {
               <button type="button" onClick={() => { setIsAdding(false); setEditingSupplier(null); }} className="bg-muted text-muted-foreground px-4 py-2 rounded-md font-medium">
                 Cancelar
               </button>
-              <button type="submit" className="bg-primary text-primary-foreground px-4 py-2 rounded-md font-medium">
-                {editingSupplier ? 'Atualizar Fornecedor' : 'Salvar Fornecedor'}
+              <button
+                type="submit"
+                disabled={addMutation.isPending || updateMutation.isPending}
+                className="bg-primary text-primary-foreground px-4 py-2 rounded-md font-medium disabled:opacity-50"
+              >
+                {addMutation.isPending || updateMutation.isPending
+                  ? 'Salvando...'
+                  : (editingSupplier ? 'Atualizar Fornecedor' : 'Salvar Fornecedor')}
               </button>
             </div>
           </form>
@@ -128,7 +144,7 @@ export default function Suppliers() {
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {suppliers.map(supplier => {
-          const suppliedCount = iphones.filter(i => i.supplier_id === supplier.id).length;
+          const suppliedCount = suppliedCountBySupplierId.get(supplier.id) || 0;
           return (
             <div key={supplier.id} className="bg-card border rounded-xl p-6 shadow-sm flex flex-col">
               <div className="flex justify-between items-start mb-4">

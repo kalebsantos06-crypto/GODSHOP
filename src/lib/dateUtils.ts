@@ -1,4 +1,5 @@
 import { addDays, addMonths, startOfDay, differenceInDays, format } from 'date-fns';
+import { getCachedLocalJson } from '../services/smartCache';
 
 /**
  * Parses a date string (either YYYY-MM-DD or full ISO format) 
@@ -216,14 +217,12 @@ export function getCalculatedInstallments(
       } catch (e) {}
     }
 
-    // 2. Check localStorage if in browser environment
-    if (Object.keys(paymentsMap).length === 0 && typeof window !== 'undefined') {
-      try {
-        const stored = localStorage.getItem(`inst_payments_${sale.id}`);
-        if (stored) {
-          paymentsMap = JSON.parse(stored);
-        }
-      } catch (e) {}
+    // 2. Check cached localStorage if in browser environment
+    if (Object.keys(paymentsMap).length === 0 && typeof window !== 'undefined' && sale.id) {
+      const cached = getCachedLocalJson<{ [key: number]: number } | null>(`inst_payments_${sale.id}`, null);
+      if (cached && typeof cached === 'object') {
+        paymentsMap = cached;
+      }
     }
 
     // 3. Fallback to sale.installments_paid count using balanced cent distribution
@@ -385,7 +384,7 @@ export function getSaleClient(sale: any, clientsList: any[] = []) {
 }
 
 /**
- * Compiles real-time installment notifications across all sales.
+ * Compiles real-time installment notifications across all sales using O(1) Map joins.
  */
 export function getSaleNotifications(
   salesList: any[],
@@ -398,13 +397,92 @@ export function getSaleNotifications(
 
   const today = startOfDay(new Date());
 
+  // Pre-build O(1) lookup indexes once instead of O(N*M) linear scans per sale
+  const clientsById = new Map<string, any>();
+  const clientsByName = new Map<string, any>();
+  const clientsByCpf = new Map<string, any>();
+  const clientsByPhone = new Map<string, any>();
+  for (const c of clientsList || []) {
+    if (!c) continue;
+    if (c.id && !clientsById.has(c.id)) clientsById.set(c.id, c);
+    if (c.name) {
+      const normName = String(c.name).trim().toLowerCase();
+      if (normName && !clientsByName.has(normName)) clientsByName.set(normName, c);
+    }
+    if (c.cpf) {
+      const normCpf = String(c.cpf).replace(/\D/g, '');
+      if (normCpf && !clientsByCpf.has(normCpf)) clientsByCpf.set(normCpf, c);
+    }
+    if (c.phone) {
+      const normPhone = String(c.phone).replace(/\D/g, '');
+      if (normPhone && !clientsByPhone.has(normPhone)) clientsByPhone.set(normPhone, c);
+    }
+  }
+
+  const iphonesById = new Map<string, any>();
+  for (const ip of iphonesList || []) {
+    if (ip?.id) iphonesById.set(ip.id, ip);
+  }
+  const consolesById = new Map<string, any>();
+  for (const con of consolesList || []) {
+    if (con?.id) consolesById.set(con.id, con);
+  }
+
+  const resolveIndexedSaleClient = (sale: any) => {
+    if (!sale) return null;
+    if (sale.client_id) {
+      const found = clientsById.get(sale.client_id);
+      if (found) return found;
+    }
+    if (sale.client && typeof sale.client === 'object' && (sale.client.name || sale.client.phone)) {
+      return {
+        id: sale.client_id || sale.client.id || 'embedded',
+        name: sale.client.name || sale.client_name || 'Cliente',
+        phone: sale.client.phone || sale.client_phone || sale.phone || '',
+        cpf: sale.client.cpf || sale.client_cpf || sale.cpf || '',
+        email: sale.client.email || sale.client_email || '',
+        address: sale.client.address || sale.client_address || '',
+        city: sale.client.city || sale.client_city || '',
+        state: sale.client.state || sale.client_state || ''
+      };
+    }
+    const saleName = sale.client_name || sale.client?.name;
+    if (saleName) {
+      const found = clientsByName.get(String(saleName).trim().toLowerCase());
+      if (found) return found;
+    }
+    const saleCpf = sale.client_cpf || sale.client?.cpf;
+    if (saleCpf) {
+      const found = clientsByCpf.get(String(saleCpf).replace(/\D/g, ''));
+      if (found) return found;
+    }
+    const salePhone = sale.client_phone || sale.client?.phone || sale.phone;
+    if (salePhone) {
+      const found = clientsByPhone.get(String(salePhone).replace(/\D/g, ''));
+      if (found) return found;
+    }
+    if (sale.client_name || sale.client_phone || sale.client_cpf) {
+      return {
+        id: sale.client_id || 'flat',
+        name: sale.client_name || 'Cliente Sem Nome',
+        phone: sale.client_phone || sale.phone || '',
+        cpf: sale.client_cpf || sale.cpf || '',
+        email: sale.client_email || sale.email || '',
+        address: sale.client_address || sale.address || '',
+        city: sale.client_city || sale.city || '',
+        state: sale.client_state || sale.state || ''
+      };
+    }
+    return null;
+  };
+
   for (const sale of salesList) {
     if (!sale.installments || Number(sale.installments) <= 1) continue;
 
     const calculatedList = getCalculatedInstallments(sale);
-    const client = getSaleClient(sale, clientsList);
-    const iphone = iphonesList.find((p: any) => p.id === sale.iphone_id);
-    const consoleObj = consolesList.find((p: any) => p.id === sale.console_id);
+    const client = resolveIndexedSaleClient(sale);
+    const iphone = sale.iphone_id ? iphonesById.get(sale.iphone_id) : undefined;
+    const consoleObj = sale.console_id ? consolesById.get(sale.console_id) : undefined;
 
     const categoryName = consoleObj ? (consoleObj.category === 'tv' ? 'TV' : (consoleObj.category === 'rice_cooker' ? 'Panela Elétrica' : (consoleObj.category === 'outro' ? 'Eletro' : 'Console'))) : 'Aparelho';
     const itemName = iphone ? `${iphone.model} ${iphone.storage}` : (consoleObj ? `${categoryName} ${consoleObj.model}` : 'Aparelho');
@@ -466,12 +544,10 @@ export function getSaleReceivedCents(sale: any): number {
       } catch (e) {}
     }
     if ((!customPayments || Object.keys(customPayments).length === 0) && typeof window !== 'undefined' && sale.id) {
-      try {
-        const storedPaymentsStr = localStorage.getItem(`inst_payments_${sale.id}`);
-        if (storedPaymentsStr) {
-          customPayments = JSON.parse(storedPaymentsStr);
-        }
-      } catch (e) {}
+      const cachedPayments = getCachedLocalJson<Record<string, any> | null>(`inst_payments_${sale.id}`, null);
+      if (cachedPayments && typeof cachedPayments === 'object') {
+        customPayments = cachedPayments;
+      }
     }
 
     if (customPayments && typeof customPayments === 'object' && Object.keys(customPayments).length > 0) {

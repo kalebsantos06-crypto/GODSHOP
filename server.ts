@@ -163,6 +163,8 @@ try {
       gift_dispatches: [],
       accessory_sales: [],
       product_photos: [],
+      collection_history: [],
+      collection_snapshots: [],
       users: [],
       store_settings: {},
       custom_payments: {},
@@ -292,6 +294,8 @@ const readCloudDb = (): any => {
         gift_dispatches: [],
         accessory_sales: [],
         product_photos: [],
+        collection_history: [],
+        collection_snapshots: [],
         users: [],
         store_settings: {},
         custom_payments: {},
@@ -386,6 +390,8 @@ const readCloudDb = (): any => {
       gift_dispatches: parsed.gift_dispatches || [],
       accessory_sales: parsed.accessory_sales || [],
       product_photos: parsed.product_photos || [],
+      collection_history: parsed.collection_history || [],
+      collection_snapshots: parsed.collection_snapshots || [],
       users: parsed.users || [],
       store_settings: parsed.store_settings || {},
       custom_payments: parsed.custom_payments || {},
@@ -411,6 +417,8 @@ const readCloudDb = (): any => {
       gift_dispatches: [],
       accessory_sales: [],
       product_photos: [],
+      collection_history: [],
+      collection_snapshots: [],
       users: [],
       store_settings: {},
       custom_payments: {},
@@ -454,7 +462,8 @@ const ALL_CLOUD_TABLES = [
   'suppliers', 'clients', 'iphones', 'consoles', 'prices', 'sales',
   'purchases', 'products', 'product_units', 'fiscal_documents', 'fiscal_configs',
   'gifts', 'gift_purchases', 'gift_dispatches', 'accessory_sales', 'product_photos', 'users',
-  'notes', 'note_checklist_items', 'note_audio'
+  'notes', 'note_checklist_items', 'note_audio', 'warranty_history',
+  'collection_history', 'collection_snapshots'
 ];
 
 // Helper to filter out deleted items
@@ -498,6 +507,8 @@ app.get("/api/cloud-db/stats", (req, res) => {
       gift_dispatches: (db.gift_dispatches || []).length,
       accessory_sales: (db.accessory_sales || []).length,
       product_photos: (db.product_photos || []).length,
+      collection_history: (db.collection_history || []).length,
+      collection_snapshots: (db.collection_snapshots || []).length,
       custom_payments: Object.keys(db.custom_payments || {}).length,
       has_settings: Boolean(db.store_settings && Object.keys(db.store_settings).length > 0),
       updated_at: db.updated_at

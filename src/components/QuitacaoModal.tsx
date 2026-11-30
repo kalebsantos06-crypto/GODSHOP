@@ -5,8 +5,6 @@ import { formatBRL } from '../lib/formatCurrency';
 import { parseLocalDate } from '../lib/dateUtils';
 import { format } from 'date-fns';
 import { openWhatsAppMessage } from '../lib/whatsappUtils';
-import { captureElementToCanvas } from '../lib/html2canvasUtils';
-import jsPDF from 'jspdf';
 
 interface QuitacaoModalProps {
   isOpen: boolean;
@@ -88,6 +86,10 @@ Atenciosamente,
     if (!printRef.current) return;
     const toastId = toast.loading('Gerando PDF do Comprovante de Quitação...');
     try {
+      const [{ captureElementToCanvas }, { default: jsPDF }] = await Promise.all([
+        import('../lib/html2canvasUtils'),
+        import('jspdf'),
+      ]);
       const canvas = await captureElementToCanvas(printRef.current, {
         scale: 2,
         backgroundColor: '#ffffff'

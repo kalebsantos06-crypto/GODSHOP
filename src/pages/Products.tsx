@@ -1,12 +1,14 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { db } from '../services/db';
 import { formatBRL } from '../lib/formatCurrency';
-import { Plus, Trash2, Edit2 } from 'lucide-react';
+import { Plus, Trash2, Edit2, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import ConfirmationModal from '../components/ui/ConfirmationModal';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { buildSearchIndex, filterIndexedItems } from '../lib/searchIndex';
 
 export default function Inventory() {
   const queryClient = useQueryClient();
@@ -89,13 +91,53 @@ export default function Inventory() {
   };
 
   const [statusFilter, setStatusFilter] = useState<'all' | 'disponivel' | 'vendido'>('all');
+  const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 250);
+  const [visibleLimit, setVisibleLimit] = useState(50);
 
-  const filteredProducts = products.filter(product => {
-    const isSold = product.status === 'vendido' || (product.stock_quantity ?? 1) === 0;
-    if (statusFilter === 'disponivel') return !isSold;
-    if (statusFilter === 'vendido') return isSold;
-    return true;
-  });
+  const { availableCount, soldCount } = useMemo(() => {
+    let available = 0;
+    let sold = 0;
+    for (const p of products) {
+      const isSold = p.status === 'vendido' || (p.stock_quantity ?? 1) === 0;
+      if (isSold) sold++;
+      else available++;
+    }
+    return { availableCount: available, soldCount: sold };
+  }, [products]);
+
+  const indexedProducts = useMemo(
+    () =>
+      buildSearchIndex(products, (p) => [
+        p.name,
+        p.category,
+        p.description,
+        p.details?.storage,
+        p.details?.ram,
+      ]),
+    [products]
+  );
+
+  const filteredProducts = useMemo(() => {
+    const searchMatched = debouncedSearchTerm.trim()
+      ? filterIndexedItems(indexedProducts, debouncedSearchTerm)
+      : products;
+    return searchMatched.filter(product => {
+      const isSold = product.status === 'vendido' || (product.stock_quantity ?? 1) === 0;
+      if (statusFilter === 'disponivel') return !isSold;
+      if (statusFilter === 'vendido') return isSold;
+      return true;
+    });
+  }, [indexedProducts, products, debouncedSearchTerm, statusFilter]);
+
+  useEffect(() => {
+    setVisibleLimit(50);
+  }, [statusFilter, debouncedSearchTerm]);
+
+  const visibleProducts = useMemo(
+    () => filteredProducts.slice(0, visibleLimit),
+    [filteredProducts, visibleLimit]
+  );
 
   if (isLoading) return <div>Carregando...</div>;
 
@@ -105,7 +147,7 @@ export default function Inventory() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Estoque de Produtos</h1>
           <p className="text-muted-foreground text-sm mt-1">Gerencie seu estoque e produtos cadastrados</p>
-          <div className="flex gap-2 mt-3">
+          <div className="flex flex-wrap items-center gap-2 mt-3">
             <button
               onClick={() => setStatusFilter('all')}
               className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors ${statusFilter === 'all' ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground hover:bg-muted/80'}`}
@@ -116,14 +158,24 @@ export default function Inventory() {
               onClick={() => setStatusFilter('disponivel')}
               className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors ${statusFilter === 'disponivel' ? 'bg-emerald-600 text-white' : 'bg-muted text-muted-foreground hover:bg-muted/80'}`}
             >
-              Disponíveis ({products.filter(p => p.status !== 'vendido' && (p.stock_quantity ?? 1) > 0).length})
+              Disponíveis ({availableCount})
             </button>
             <button
               onClick={() => setStatusFilter('vendido')}
               className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors ${statusFilter === 'vendido' ? 'bg-amber-600 text-white' : 'bg-muted text-muted-foreground hover:bg-muted/80'}`}
             >
-              Vendidos ({products.filter(p => p.status === 'vendido' || (p.stock_quantity ?? 1) === 0).length})
+              Vendidos ({soldCount})
             </button>
+            <div className="relative ml-auto sm:ml-2">
+              <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Buscar produto..."
+                className="pl-8 pr-3 py-1 border rounded-md text-xs bg-background w-44 sm:w-56"
+              />
+            </div>
           </div>
         </div>
         <button 
@@ -206,8 +258,12 @@ export default function Inventory() {
               <textarea name="description" defaultValue={editingProduct?.description} className="w-full p-2 border rounded-md" />
             </div>
             <div className="flex items-end gap-2">
-              <button type="submit" className="bg-primary text-primary-foreground px-4 py-2 rounded-md font-medium flex-1">
-                {editingProduct ? 'Atualizar' : 'Salvar'}
+              <button
+                type="submit"
+                disabled={addMutation.isPending || updateMutation.isPending}
+                className="bg-primary text-primary-foreground px-4 py-2 rounded-md font-medium flex-1 disabled:opacity-50"
+              >
+                {addMutation.isPending || updateMutation.isPending ? 'Salvando...' : (editingProduct ? 'Atualizar' : 'Salvar')}
               </button>
               <button type="button" onClick={() => { setIsAdding(false); setEditingProduct(null); }} className="bg-muted text-muted-foreground px-4 py-2 rounded-md font-medium">
                 Cancelar
@@ -232,7 +288,7 @@ export default function Inventory() {
               </tr>
             </thead>
             <tbody className="divide-y">
-              {filteredProducts.map((product) => {
+              {visibleProducts.map((product) => {
                 const isSold = product.status === 'vendido' || (product.stock_quantity ?? 1) === 0;
                 return (
                   <tr key={product.id} className="hover:bg-muted/50">
@@ -286,6 +342,17 @@ export default function Inventory() {
             </tbody>
           </table>
         </div>
+        {filteredProducts.length > visibleProducts.length && (
+          <div className="p-4 border-t flex items-center justify-center">
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((prev) => prev + 50)}
+              className="px-4 py-2 rounded-lg border bg-background hover:bg-muted text-xs font-semibold transition cursor-pointer"
+            >
+              Carregar mais ({filteredProducts.length - visibleProducts.length} restantes)
+            </button>
+          </div>
+        )}
       </div>
 
       <ConfirmationModal

@@ -48,39 +48,35 @@ const safeRemoveStorage = (key: string): void => {
   } catch {}
 };
 
-export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(() => {
-    try {
-      const loggedOut = safeGetStorage('auth_logged_out') === 'true';
-      if (loggedOut) return null;
-      const cached = safeGetStorage('auth_cached_user');
-      if (cached) return JSON.parse(cached);
-      return {
-        id: 'default-godshop-admin',
-        email: safeGetStorage('godshop_saved_email') || 'admin@godshop.com',
-        role: 'authenticated',
-      };
-    } catch {
-      return {
-        id: 'default-godshop-admin',
-        email: 'admin@godshop.com',
-        role: 'authenticated',
-      };
+const EXPLICIT_LOGIN_KEY = 'auth_explicit_login';
+
+const readValidCachedUser = (): User | null => {
+  try {
+    if (safeGetStorage('auth_logged_out') === 'true') return null;
+    if (safeGetStorage(EXPLICIT_LOGIN_KEY) !== 'true') return null;
+    const cached = safeGetStorage('auth_cached_user');
+    if (!cached) return null;
+    const parsed = JSON.parse(cached);
+    if (!parsed || !parsed.id || parsed.id === 'default-godshop-admin') {
+      safeRemoveStorage('auth_cached_user');
+      safeRemoveStorage(EXPLICIT_LOGIN_KEY);
+      return null;
     }
-  });
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<User | null>(() => readValidCachedUser());
 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    try {
-      const loggedOut = safeGetStorage('auth_logged_out') === 'true';
-      if (loggedOut) return false;
-      return true;
-    } catch {
-      return true;
-    }
+    return Boolean(readValidCachedUser());
   });
 
   const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() => {
-    return safeGetStorage('auth_offline_mode') === 'true';
+    return Boolean(readValidCachedUser()) && safeGetStorage('auth_offline_mode') === 'true';
   });
 
   useEffect(() => {
@@ -88,7 +84,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const syncSession = async () => {
       try {
         const loggedOut = safeGetStorage('auth_logged_out') === 'true';
-        if (loggedOut) {
+        const hasExplicitLogin = safeGetStorage(EXPLICIT_LOGIN_KEY) === 'true';
+        const cachedUser = readValidCachedUser();
+
+        if (loggedOut || !hasExplicitLogin || !cachedUser) {
           if (mounted) {
             setUser(null);
             setIsAuthenticated(false);
@@ -98,27 +97,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         const { data } = await supabase.auth.getSession();
         if (!mounted) return;
-        if (data?.session?.user) {
+        if (data?.session?.user && data.session.user.id !== 'default-godshop-admin') {
           setUser(data.session.user);
           setIsAuthenticated(true);
           setIsOfflineMode(data.session.access_token === 'local');
           safeSetStorage('auth_cached_user', JSON.stringify(data.session.user));
           safeSetStorage('auth_offline_mode', data.session.access_token === 'local' ? 'true' : 'false');
         } else {
-          const cachedUserStr = safeGetStorage('auth_cached_user');
-          if (cachedUserStr) {
-            setUser(JSON.parse(cachedUserStr));
-            setIsAuthenticated(true);
-          } else {
-            const defaultUser: User = {
-              id: 'default-godshop-admin',
-              email: safeGetStorage('godshop_saved_email') || 'admin@godshop.com',
-              role: 'authenticated',
-            };
-            setUser(defaultUser);
-            setIsAuthenticated(true);
-            safeSetStorage('auth_cached_user', JSON.stringify(defaultUser));
-          }
+          setUser(cachedUser);
+          setIsAuthenticated(true);
         }
       } catch {
         // Never block app boot on network/storage error
@@ -139,6 +126,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       safeRemoveStorage('auth_logged_out');
+      safeSetStorage(EXPLICIT_LOGIN_KEY, 'true');
       setUser(result.user);
       setIsAuthenticated(true);
       setIsOfflineMode(Boolean(result.fallbackUsed));
@@ -158,6 +146,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       safeRemoveStorage('auth_logged_out');
+      safeSetStorage(EXPLICIT_LOGIN_KEY, 'true');
       setUser(result.user);
       setIsAuthenticated(true);
       setIsOfflineMode(Boolean(result.fallbackUsed));
@@ -180,6 +169,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
 
     safeRemoveStorage('auth_logged_out');
+    safeSetStorage(EXPLICIT_LOGIN_KEY, 'true');
     setUser(fallbackUser);
     setIsAuthenticated(true);
     setIsOfflineMode(true);
@@ -202,6 +192,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setIsAuthenticated(false);
     setIsOfflineMode(false);
     safeSetStorage('auth_logged_out', 'true');
+    safeRemoveStorage(EXPLICIT_LOGIN_KEY);
     safeRemoveStorage('auth_offline_mode');
     safeRemoveStorage('auth_cached_user');
   };

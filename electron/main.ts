@@ -10,6 +10,9 @@ if (process.platform === 'win32') {
   app.setAppUserModelId('com.godshop.app');
 }
 
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+
 function resolveIconPath(): string {
   const candidates = [
     path.join(__dirname, '../dist/favicon.ico'),
@@ -33,6 +36,7 @@ function createWindow() {
     height: 800,
     minWidth: 960,
     minHeight: 600,
+    autoHideMenuBar: true,
     title: 'GODSHOP — Sistema de Gestão Comercial',
     icon: resolveIconPath(),
     webPreferences: {

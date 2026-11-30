@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { getBaseUrl, copyToClipboard, shareContent, getCurrentAppOrigin, isPrivateOrPreviewOrigin } from '../utils/url';
 import { 
   generateRegistrationLink, 
@@ -8,10 +8,11 @@ import {
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { db, checkD1CloudHealth } from '../services/db';
 import { getRealtimeStatus } from '../services/realtime';
-import { Plus, Trash2, Phone, Edit2, MessageCircle, Link as LinkIcon, Copy, Check, Mail, FileText, MapPin, Eye, Shield, Laptop, Calendar, User, Info, Smartphone, FileSpreadsheet, X, Sparkles, ZoomIn, ZoomOut, RotateCw, Printer, Download, CreditCard, ExternalLink, Lock, RefreshCw, Share2, Camera } from 'lucide-react';
+import { Plus, Trash2, Phone, Edit2, MessageCircle, Link as LinkIcon, Copy, Check, Mail, FileText, MapPin, Eye, Shield, Laptop, Calendar, User, Info, Smartphone, FileSpreadsheet, X, Sparkles, ZoomIn, ZoomOut, RotateCw, Printer, Download, CreditCard, ExternalLink, Lock, RefreshCw, Share2, Camera, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import ConfirmationModal from '../components/ui/ConfirmationModal';
 import WhatsAppStatusModal from '../components/WhatsAppStatusModal';
+import BillingChargeModal from '../components/BillingChargeModal';
 import ClientPhotoCapture from '../components/ClientPhotoCapture';
 import { WhatsAppStatusType } from '../lib/whatsappUtils';
 import { useAuth } from '../types/AuthContext';
@@ -19,6 +20,11 @@ import { cn } from '../lib/utils';
 import { soundService } from '../utils/sound';
 import { notificationService } from '../services/notificationService';
 import { getNotificationConfig } from '../services/notificationPreferences';
+import { buildBillingPortfolioReport, formatDueDateBR, getBillingConfig } from '../services/billingService';
+import { formatBRL } from '../lib/formatCurrency';
+import { InstallmentBillingCalculation } from '../types';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { buildSearchIndex, filterIndexedItems } from '../lib/searchIndex';
 
 export default function Clients() {
   const { user } = useAuth();
@@ -45,8 +51,12 @@ export default function Clients() {
   const [statusModalOpen, setStatusModalOpen] = useState(false);
   const [statusClientData, setStatusClientData] = useState<{ name: string; phone: string; itemName?: string } | null>(null);
   const [statusDefaultType, setStatusDefaultType] = useState<WhatsAppStatusType>('registration');
+  const [billingChargeModalOpen, setBillingChargeModalOpen] = useState(false);
+  const [selectedBillingCalc, setSelectedBillingCalc] = useState<InstallmentBillingCalculation | null>(null);
   
   const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 250);
+  const [visibleClientLimit, setVisibleClientLimit] = useState(36);
   const [selectedPreviewClient, setSelectedPreviewClient] = useState<any>(null);
   const [previewDocZoom, setPreviewDocZoom] = useState(100);
   const [previewDocRotation, setPreviewDocRotation] = useState(0);
@@ -608,16 +618,99 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
     queryFn: () => db.clients.list(),
   });
 
-  const filteredClients = clients.filter(client => 
-    client.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    client.phone.includes(searchTerm) ||
-    (client.cpf && client.cpf.includes(searchTerm))
+  const indexedClients = useMemo(
+    () =>
+      buildSearchIndex(
+        clients,
+        (c) => [c.name, c.email, c.city, c.neighborhood],
+        (c) => [c.phone, c.cpf]
+      ),
+    [clients]
+  );
+
+  const filteredClients = useMemo(
+    () => filterIndexedItems(indexedClients, debouncedSearchTerm),
+    [indexedClients, debouncedSearchTerm]
+  );
+
+  useEffect(() => {
+    setVisibleClientLimit(36);
+  }, [debouncedSearchTerm]);
+
+  const visibleClients = useMemo(
+    () => filteredClients.slice(0, visibleClientLimit),
+    [filteredClients, visibleClientLimit]
   );
 
   const { data: sales = [] } = useQuery({
     queryKey: ['sales'],
     queryFn: () => db.sales.list(),
   });
+
+  const { data: iphones = [] } = useQuery({
+    queryKey: ['iphones'],
+    queryFn: () => db.iphones.list(),
+  });
+
+  const { data: consoles = [] } = useQuery({
+    queryKey: ['consoles'],
+    queryFn: () => db.consoles.list(),
+  });
+
+  const { data: products = [] } = useQuery({
+    queryKey: ['products'],
+    queryFn: () => db.products.list(),
+  });
+
+  const { data: collectionSnapshots = [] } = useQuery({
+    queryKey: ['collection_snapshots'],
+    queryFn: () => db.collection_snapshots.list(),
+  });
+
+  const billingConfig = useMemo(() => getBillingConfig(), [billingChargeModalOpen, selectedPreviewClient]);
+
+  const billingPortfolio = useMemo(
+    () =>
+      buildBillingPortfolioReport(
+        sales,
+        clients,
+        iphones,
+        consoles,
+        products,
+        billingConfig,
+        collectionSnapshots
+      ),
+    [sales, clients, iphones, consoles, products, billingConfig, collectionSnapshots]
+  );
+
+  const salesCountByClientId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of sales) {
+      if (s?.client_id) {
+        counts.set(s.client_id, (counts.get(s.client_id) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [sales]);
+
+  const overdueByClientKey = useMemo(() => {
+    const byId = new Map<string, InstallmentBillingCalculation[]>();
+    const byName = new Map<string, InstallmentBillingCalculation[]>();
+    for (const item of billingPortfolio.overdueInstallments) {
+      if (item.clientId) {
+        const list = byId.get(item.clientId) || [];
+        list.push(item);
+        byId.set(item.clientId, list);
+      }
+      const normName = item.clientName?.trim().toLowerCase();
+      if (normName) {
+        const list = byName.get(normName) || [];
+        list.push(item);
+        byName.set(normName, list);
+      }
+    }
+    return { byId, byName };
+  }, [billingPortfolio.overdueInstallments]);
 
   const addMutation = useMutation({
     mutationFn: (newClient: any) => db.clients.create(newClient),
@@ -1453,16 +1546,25 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
       )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {filteredClients.map(client => {
-          const clientSales = sales.filter(s => s.client_id === client.id);
+        {visibleClients.map(client => {
+          const clientSalesCount = salesCountByClientId.get(client.id) || 0;
+          const byIdList = overdueByClientKey.byId.get(client.id);
+          const byNameList = client.name ? overdueByClientKey.byName.get(client.name.trim().toLowerCase()) : undefined;
+          const clientOverdueItems = byIdList && byIdList.length > 0 ? byIdList : (byNameList || []);
+          const primaryOverdue = clientOverdueItems[0];
+          const clientOverdueTotal = clientOverdueItems.reduce((acc, it) => acc + it.updatedTotal, 0);
           return (
-            <div key={client.id} className="bg-card border rounded-xl p-6 shadow-sm flex flex-col">
+            <div key={client.id} className={cn(
+              "perf-list-item bg-card border rounded-xl p-6 shadow-sm flex flex-col",
+              clientOverdueItems.length > 0 ? "border-red-500/40" : ""
+            )}>
               <div className="flex justify-between items-start mb-4 gap-2">
                 <div className="flex items-center gap-3 min-w-0">
                   {client.foto_cliente_url ? (
                     <img
                       src={client.foto_cliente_url}
                       alt={client.name}
+                      loading="lazy"
                       className="h-10 w-10 rounded-xl object-cover border border-[#D4AF37]/40 shrink-0"
                     />
                   ) : null}
@@ -1495,10 +1597,10 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
                 </div>
               </div>
               <div className="flex flex-col gap-2 text-muted-foreground mb-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Phone className="h-4 w-4" />
-                    <span className="text-sm">{client.phone}</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Phone className="h-4 w-4 shrink-0" />
+                    <span className="text-sm truncate">{client.phone}</span>
                   </div>
                   <button 
                     onClick={() => {
@@ -1509,7 +1611,7 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
                       setStatusDefaultType('registration');
                       setStatusModalOpen(true);
                     }}
-                    className="bg-emerald-600 text-white px-3 py-1.5 rounded-xl hover:bg-emerald-500 transition-all shadow-sm flex items-center gap-1.5 text-xs font-bold cursor-pointer"
+                    className="bg-emerald-600 text-white px-3 py-1.5 rounded-xl hover:bg-emerald-500 transition-all shadow-sm flex items-center gap-1.5 text-xs font-bold cursor-pointer shrink-0"
                     title="Avisar Status via WhatsApp (Cadastro, Pedido, Entrega)"
                   >
                     <MessageCircle className="h-3.5 w-3.5" />
@@ -1527,10 +1629,24 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
                   </div>
                 )}
               </div>
-              <div className="mt-auto pt-4 border-t">
+              <div className="mt-auto pt-4 border-t flex items-center justify-between gap-2">
                 <p className="text-sm text-muted-foreground">
-                  <span className="font-medium text-foreground">{clientSales.length}</span> compras realizadas
+                  <span className="font-medium text-foreground">{clientSalesCount}</span> compras realizadas
                 </p>
+                {primaryOverdue && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedBillingCalc(primaryOverdue);
+                      setBillingChargeModalOpen(true);
+                    }}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    title={`${clientOverdueItems.length} parcela(s) vencida(s) (${formatBRL(clientOverdueTotal)})`}
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    <span>Cobrar ({clientOverdueItems.length})</span>
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -1541,6 +1657,17 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
           </div>
         )}
       </div>
+      {filteredClients.length > visibleClients.length && (
+        <div className="flex justify-center pt-2">
+          <button
+            type="button"
+            onClick={() => setVisibleClientLimit((prev) => prev + 36)}
+            className="px-4 py-2 rounded-xl border bg-card hover:bg-muted text-xs font-semibold transition cursor-pointer"
+          >
+            Carregar mais clientes ({filteredClients.length - visibleClients.length} restantes)
+          </button>
+        </div>
+      )}
 
       <ConfirmationModal
         isOpen={!!deleteId}
@@ -1901,22 +2028,22 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
                 </div>
               )}
 
-              {/* Seção 5: Resumo Comercial */}
+              {/* Seção 5: Perfil Financeiro & Crediário */}
               <div className="space-y-3">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-[#D4AF37] flex items-center gap-1.5">
                   <FileSpreadsheet className="h-3.5 w-3.5" />
-                  Histórico Comercial
+                  Perfil Financeiro & Histórico Comercial
                 </h3>
                 <div className="grid grid-cols-2 gap-4 bg-neutral-900/60 border border-white/5 rounded-xl p-4">
                   <div className="text-center sm:text-left">
                     <span className="block text-[10px] text-neutral-400 uppercase font-bold">Compras Realizadas</span>
-                    <span className="text-xl sm:text-2xl font-black text-white">
+                    <span className="text-xl sm:text-2xl font-black text-white font-mono tabular-nums">
                       {sales.filter((s: any) => s.client_id === selectedPreviewClient.id).length}
                     </span>
                   </div>
                   <div className="text-center sm:text-left">
                     <span className="block text-[10px] text-neutral-400 uppercase font-bold">Valor Total Comprado</span>
-                    <span className="text-xl sm:text-2xl font-black text-emerald-400">
+                    <span className="text-xl sm:text-2xl font-black text-emerald-400 font-mono tabular-nums">
                       {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(
                         sales
                           .filter((s: any) => s.client_id === selectedPreviewClient.id)
@@ -1925,6 +2052,87 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
                     </span>
                   </div>
                 </div>
+
+                {(() => {
+                  const clientOpenInstallments = billingPortfolio.allPendingInstallments.filter(
+                    (it) =>
+                      it.clientId === selectedPreviewClient.id ||
+                      it.clientName?.toLowerCase() === selectedPreviewClient.name?.toLowerCase()
+                  );
+                  if (clientOpenInstallments.length === 0) {
+                    return (
+                      <div className="p-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 text-xs text-emerald-300 flex items-center gap-2">
+                        <Check className="h-4 w-4 shrink-0" />
+                        <span>Nenhuma parcela em aberto ou vencida para este cliente.</span>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-bold uppercase text-neutral-400 flex items-center justify-between">
+                        <span>Parcelas em Aberto ({clientOpenInstallments.length})</span>
+                        <span className="font-mono tabular-nums text-white">
+                          Total em aberto: {formatBRL(clientOpenInstallments.reduce((s, i) => s + i.updatedTotal, 0))}
+                        </span>
+                      </div>
+                      <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                        {clientOpenInstallments.map((instCalc) => {
+                          const isOverdue =
+                            instCalc.status === 'overdue' || instCalc.status === 'prolonged_overdue';
+                          return (
+                            <div
+                              key={instCalc.id}
+                              className={cn(
+                                'p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs',
+                                isOverdue
+                                  ? 'bg-red-500/10 border-red-500/35'
+                                  : 'bg-neutral-900/60 border-white/10'
+                              )}
+                            >
+                              <div className="space-y-0.5 min-w-0">
+                                <div className="font-bold text-white flex items-center gap-2 flex-wrap">
+                                  <span>
+                                    {instCalc.productName} · Parcela {instCalc.installmentIndex}/{instCalc.totalInstallments}
+                                  </span>
+                                  {isOverdue && (
+                                    <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/30 text-[10px] font-bold">
+                                      {instCalc.daysOverdue}d atraso
+                                    </span>
+                                  )}
+                                  {instCalc.status === 'within_tolerance' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                                      Tolerância ({instCalc.daysOverdue}/{instCalc.toleranceDays}d)
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-neutral-400 font-mono tabular-nums">
+                                  Venc.: {formatDueDateBR(instCalc.dueDate)} · Orig: {formatBRL(instCalc.originalAmount)}
+                                  {instCalc.chargesApplied
+                                    ? ` · Multa ${formatBRL(instCalc.lateFeeAmount)} + Juros ${formatBRL(instCalc.dailyInterestAmount)}`
+                                    : ''}
+                                </div>
+                                <div className="text-xs font-bold text-white font-mono tabular-nums">
+                                  Total Atualizado: {formatBRL(instCalc.updatedTotal)}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedBillingCalc(instCalc);
+                                  setBillingChargeModalOpen(true);
+                                }}
+                                className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                                <span>Cobrar pelo WhatsApp</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
 
@@ -2366,6 +2574,16 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
         clientPhone={statusClientData?.phone || ''}
         itemName={statusClientData?.itemName || ''}
         defaultStatusType={statusDefaultType}
+      />
+
+      {/* MODAL DE COBRANÇA INTELIGENTE E JUROS DIÁRIOS WHATSAPP */}
+      <BillingChargeModal
+        isOpen={billingChargeModalOpen}
+        onClose={() => {
+          setBillingChargeModalOpen(false);
+          setSelectedBillingCalc(null);
+        }}
+        calculation={selectedBillingCalc}
       />
     </div>
   );

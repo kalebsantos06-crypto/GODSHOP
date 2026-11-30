@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, Suspense, lazy } from 'react';
 import { Outlet, Link, useLocation } from 'react-router-dom';
 import { 
   LayoutDashboard, Smartphone, ShoppingCart, Users, Truck, FileText, 
@@ -140,24 +140,49 @@ export default function Layout() {
     refetchInterval: 45000,
   });
 
-  // Compile notifications list using unified real-time calculation engine
-  const notifications: NotificationItem[] = isAuthenticated 
-    ? getSaleNotifications(salesList || [], clientsList || [], iphonesList || [], consolesList || []) 
-    : [];
+  // Compile notifications list using unified real-time calculation engine (memoized)
+  const clientsById = useMemo(
+    () => new Map<string, any>((clientsList || []).map((c: any) => [c.id, c])),
+    [clientsList]
+  );
+  const salesById = useMemo(
+    () => new Map<string, any>((salesList || []).map((s: any) => [s.id, s])),
+    [salesList]
+  );
+
+  const notifications: NotificationItem[] = useMemo(
+    () =>
+      isAuthenticated
+        ? getSaleNotifications(salesList || [], clientsList || [], iphonesList || [], consolesList || [])
+        : [],
+    [isAuthenticated, salesList, clientsList, iphonesList, consolesList]
+  );
 
   // Filter notifications using configured advance days (default 2 days)
   const advanceDaysWindow = Number.isFinite(notifConfig.advanceDays) ? notifConfig.advanceDays : 2;
-  const recentNotifications = notifConfig.notifyBilling
-    ? notifications.filter(n => n.daysDiff <= advanceDaysWindow)
-    : [];
+  const recentNotifications = useMemo(
+    () => (notifConfig.notifyBilling ? notifications.filter(n => n.daysDiff <= advanceDaysWindow) : []),
+    [notifConfig.notifyBilling, notifications, advanceDaysWindow]
+  );
   const allNotifications = notifications;
-  const unreadRegistrationFeed = notifFeedList.filter(
-    (f) => !f.read && (f.category === 'client' || f.category === 'remote_client' || f.category === 'signature')
+  const unreadRegistrationFeed = useMemo(
+    () =>
+      notifFeedList.filter(
+        (f) => !f.read && (f.category === 'client' || f.category === 'remote_client' || f.category === 'signature')
+      ),
+    [notifFeedList]
   );
   const badgeCount = recentNotifications.length + pendingRemoteList.length + unreadRegistrationFeed.length;
 
-  const layoutAttendantName = localStorage.getItem('auto_attendant_name') || 'Karen';
-  const layoutPixInfo = localStorage.getItem('auto_pix_info') || 'Chave Pix (Celular/Telefone): 13036942637\nNome: Kaleb dos Santos Gonçalves';
+  const { layoutAttendantName, layoutPixInfo } = useMemo(
+    () => ({
+      layoutAttendantName: localStorage.getItem('auto_attendant_name') || 'Karen',
+      layoutPixInfo:
+        localStorage.getItem('auto_pix_info') ||
+        'Chave Pix (Celular/Telefone): 13036942637\nNome: Kaleb dos Santos Gonçalves',
+    }),
+    []
+  );
 
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
 
@@ -486,8 +511,8 @@ export default function Layout() {
               notifiedSigs.push(newRecord.id);
               localStorage.setItem('godshop_notified_signature_ids', JSON.stringify(notifiedSigs.slice(-200)));
               const saleObj = newRecord.sale_data?.sale || newRecord;
-              const matchedSale = (salesList || []).find((s: any) => s?.id === newRecord.id) || saleObj;
-              const matchedClient = (clientsList || []).find((c: any) => c?.id === matchedSale?.client_id);
+              const matchedSale = salesById.get(newRecord.id) || saleObj;
+              const matchedClient = matchedSale?.client_id ? clientsById.get(matchedSale.client_id) : undefined;
               const signerName =
                 newRecord.client_name ||
                 newRecord.sale_data?.client?.name ||
@@ -571,7 +596,7 @@ export default function Layout() {
             pendingChanged = true;
             notifiedChanged = true;
 
-            const client = (clientsList || []).find((c: any) => c?.id === s.client_id);
+            const client = s.client_id ? clientsById.get(s.client_id) : undefined;
             const signerName = client?.name || s.client_name || 'Cliente';
             const itemDesc = s.item_name || (Array.isArray(s.items) && s.items[0]?.name) || '';
 
@@ -600,7 +625,7 @@ export default function Layout() {
         localStorage.setItem('godshop_notified_signature_ids', JSON.stringify(Array.from(notifiedSet).slice(-300)));
       }
     } catch {}
-  }, [isAuthenticated, salesList, clientsList]);
+  }, [isAuthenticated, salesList, clientsById]);
 
   // Also ensure polled remote registrations trigger notifications if they arrived while offline/closed
   useEffect(() => {
@@ -944,6 +969,7 @@ export default function Layout() {
     { name: 'Mimos', href: '/gifts', icon: Gift },
     { name: 'Vendas', href: '/sales', icon: ShoppingCart },
     { name: 'Gestão de Lucros', href: '/profits', icon: TrendingUp },
+    { name: 'Cobranças', href: '/collections', icon: DollarSign },
     { name: 'Clientes', href: '/clients', icon: Users },
     { name: 'Fornecedores', href: '/suppliers', icon: Truck },
     { name: 'Nota NF', href: '/fiscal', icon: Receipt },
@@ -963,7 +989,7 @@ export default function Layout() {
       {activeScreenBanner && !activeFloatingNotif && (
         <div className="fixed top-4 left-4 right-4 sm:left-auto sm:right-4 sm:w-96 z-[9999] animate-in slide-in-from-top-12 duration-300">
           <div className={cn(
-            "p-4 rounded-2xl border shadow-[0_25px_50px_-12px_rgba(0,0,0,0.45)] backdrop-blur-2xl transition-all relative flex flex-col gap-3",
+            "p-4 rounded-2xl border shadow-[0_25px_50px_-12px_rgba(0,0,0,0.45)] backdrop-blur-md transition-all relative flex flex-col gap-3",
             theme === 'dark'
               ? "bg-zinc-950/95 border-emerald-500/25 text-white"
               : "bg-white/95 border-emerald-500/25 text-zinc-900 shadow-xl"
@@ -1034,7 +1060,7 @@ export default function Layout() {
       {activeFloatingNotif && (
         <div className="fixed top-4 left-4 right-4 sm:left-auto sm:right-4 sm:w-96 z-[9999] animate-in slide-in-from-top-12 duration-500">
           <div className={cn(
-            "p-4 rounded-2xl border shadow-[0_25px_50px_-12px_rgba(0,0,0,0.5)] backdrop-blur-2xl transition-all relative flex flex-col gap-3",
+            "p-4 rounded-2xl border shadow-[0_25px_50px_-12px_rgba(0,0,0,0.5)] backdrop-blur-md transition-all relative flex flex-col gap-3",
             theme === 'dark' 
               ? "bg-zinc-950/95 border-white/10 text-white" 
               : "bg-white/95 border-black/10 text-zinc-900 shadow-xl"
@@ -1135,7 +1161,7 @@ export default function Layout() {
 
       {/* Header */}
       <header className={cn(
-        "backdrop-blur-2xl border-b flex items-center px-4 sm:px-6 py-3 shrink-0 z-50 shadow-2xl transition-colors duration-500",
+        "backdrop-blur-md border-b flex items-center px-4 sm:px-6 py-3 shrink-0 z-50 shadow-2xl transition-colors duration-500",
         theme === 'dark' ? "bg-background/20 border-white/5" : "bg-white/40 border-black/5"
       )}>
         <div className="flex-1 flex items-center gap-2">

@@ -29,7 +29,8 @@ const ALL_CLOUD_TABLES = [
   'suppliers', 'clients', 'iphones', 'consoles', 'prices', 'sales',
   'purchases', 'products', 'product_units', 'fiscal_documents', 'fiscal_configs',
   'gifts', 'gift_purchases', 'gift_dispatches', 'accessory_sales', 'product_photos', 'users',
-  'notes', 'note_checklist_items', 'note_audio', 'warranty_history'
+  'notes', 'note_checklist_items', 'note_audio', 'warranty_history',
+  'collection_history', 'collection_snapshots'
 ];
 
 let schemaBootstrapped = false;
@@ -593,6 +594,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           gift_dispatches: (data.gift_dispatches || []).length,
           accessory_sales: (data.accessory_sales || []).length,
           product_photos: (data.product_photos || []).length,
+          collection_history: (data.collection_history || []).length,
+          collection_snapshots: (data.collection_snapshots || []).length,
           custom_payments: Object.keys(data.custom_payments || {}).length,
           has_settings: Boolean(data.store_settings && Object.keys(data.store_settings).length > 0),
           updated_at: data.updated_at,

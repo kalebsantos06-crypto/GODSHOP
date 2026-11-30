@@ -87,7 +87,44 @@ export default defineConfig(({ command }) => ({
   },
   build: {
     outDir: 'dist',
-    chunkSizeWarningLimit: 1600,
+    target: ['es2020', 'chrome87', 'safari14'],
+    minify: 'esbuild',
+    cssCodeSplit: true,
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return;
+          if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/react-router-dom/') || id.includes('/scheduler/')) {
+            return 'vendor-react';
+          }
+          if (id.includes('/@tanstack/')) {
+            return 'vendor-query';
+          }
+          if (id.includes('/@supabase/')) {
+            return 'vendor-supabase';
+          }
+          if (id.includes('/recharts/') || id.includes('/d3-') || id.includes('/victory-vendor/')) {
+            return 'vendor-charts';
+          }
+          if (id.includes('/jspdf/') || id.includes('/html2canvas')) {
+            return 'vendor-pdf';
+          }
+          if (id.includes('/motion/') || id.includes('/framer-motion/')) {
+            return 'vendor-motion';
+          }
+          if (id.includes('/@capacitor')) {
+            return 'vendor-capacitor';
+          }
+          if (id.includes('/lucide-react/')) {
+            return 'vendor-icons';
+          }
+          if (id.includes('/date-fns/')) {
+            return 'vendor-dates';
+          }
+        },
+      },
+    },
   },
   server: {
     hmr: false,

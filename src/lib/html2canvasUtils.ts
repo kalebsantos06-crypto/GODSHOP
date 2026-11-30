@@ -1,4 +1,4 @@
-import html2canvas, { Options } from 'html2canvas-pro';
+import type { Options } from 'html2canvas-pro';
 
 /**
  * Safely sanitizes CSS string by replacing unsupported modern color functions
@@ -208,5 +208,6 @@ export async function captureElementToCanvas(
     ...options
   };
 
+  const { default: html2canvas } = await import('html2canvas-pro');
   return html2canvas(element, mergedOptions);
 }

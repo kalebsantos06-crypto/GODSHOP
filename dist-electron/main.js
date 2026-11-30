@@ -30,6 +30,8 @@ var isDev = process.env.NODE_ENV === "development" || process.env.VITE_DEV_SERVE
 if (process.platform === "win32") {
   import_electron.app.setAppUserModelId("com.godshop.app");
 }
+import_electron.app.commandLine.appendSwitch("enable-gpu-rasterization");
+import_electron.app.commandLine.appendSwitch("enable-zero-copy");
 function resolveIconPath() {
   const candidates = [
     import_path.default.join(__dirname, "../dist/favicon.ico"),
@@ -52,6 +54,7 @@ function createWindow() {
     height: 800,
     minWidth: 960,
     minHeight: 600,
+    autoHideMenuBar: true,
     title: "GODSHOP \u2014 Sistema de Gest\xE3o Comercial",
     icon: resolveIconPath(),
     webPreferences: {

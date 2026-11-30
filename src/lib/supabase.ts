@@ -131,9 +131,9 @@ export async function verifyOfflinePassword(
       return { ok: true };
     }
 
-    return { ok: false, reason: 'Usuário não cadastrado neste dispositivo.' };
+    return { ok: false, reason: 'Conecte-se à internet para autenticar este usuário pela primeira vez.' };
   } catch {
-    return { ok: true };
+    return { ok: false, reason: 'Falha ao validar credenciais locais.' };
   }
 }
 
@@ -246,7 +246,7 @@ export async function performD1AuthRequest(
     // Network error ("Failed to fetch") / offline / timeout -> fall through cleanly to offline verifier
   }
 
-  const check = await verifyOfflinePassword(formattedEmail, password, true);
+  const check = await verifyOfflinePassword(formattedEmail, password, endpoint === '/api/auth/register');
   if (!check.ok) {
     return { user: null, error: { message: check.reason || 'E-mail ou senha incorretos.' } };
   }

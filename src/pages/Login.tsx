@@ -15,7 +15,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { db } from '../services/db';
+import { db, getCloudApiUrl } from '../services/db';
 
 export default function Login() {
   const [savedUserEmail, setSavedUserEmail] = useState(() => {
@@ -87,7 +87,7 @@ export default function Login() {
     // Fetch store branding from server and cloud sync once on mount
     const fetchBranding = async () => {
       try {
-        const res = await fetch('/api/settings');
+        const res = await fetch(getCloudApiUrl('/api/settings'));
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data = await res.json();

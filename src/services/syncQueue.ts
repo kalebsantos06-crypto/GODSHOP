@@ -1,5 +1,6 @@
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { broadcastLocalChange } from './realtime';
+import { getCachedLocalJson, primeCachedLocalJson } from './smartCache';
 
 export interface QueueItem {
   id: string;
@@ -71,8 +72,7 @@ function getIDB(): Promise<IDBDatabase | null> {
 function getLocalStorageQueue(): QueueItem[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? JSON.parse(raw) : [];
+    return getCachedLocalJson<QueueItem[]>(STORAGE_KEY, []);
   } catch (e) {
     return [];
   }
@@ -84,7 +84,9 @@ function getLocalStorageQueue(): QueueItem[] {
 function saveLocalStorageQueue(queue: QueueItem[]) {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(queue));
+    const serialized = JSON.stringify(queue);
+    localStorage.setItem(STORAGE_KEY, serialized);
+    primeCachedLocalJson(STORAGE_KEY, serialized, queue);
   } catch (e) {}
 }
 
@@ -375,9 +377,7 @@ export function removeOfflineOperationsForRecord(table: string, recordId: string
 function isRecordDeletedLocally(table: string, recordId?: string): boolean {
   if (!recordId || typeof localStorage === 'undefined') return false;
   try {
-    const raw = localStorage.getItem(`db_deleted_${table}`);
-    if (!raw) return false;
-    const ids = JSON.parse(raw);
+    const ids = getCachedLocalJson<string[]>(`db_deleted_${table}`, []);
     return Array.isArray(ids) && ids.includes(recordId);
   } catch {
     return false;
@@ -387,9 +387,7 @@ function isRecordDeletedLocally(table: string, recordId?: string): boolean {
 function getLocalFallbackSaleRecord(recordId?: string): any | null {
   if (!recordId || typeof localStorage === 'undefined') return null;
   try {
-    const raw = localStorage.getItem('db_fallback_sales');
-    if (!raw) return null;
-    const rows = JSON.parse(raw);
+    const rows = getCachedLocalJson<any[]>('db_fallback_sales', []);
     if (!Array.isArray(rows)) return null;
     return rows.find((r: any) => r && r.id === recordId) || null;
   } catch {
@@ -504,10 +502,11 @@ export async function replaySyncQueue(): Promise<{ processed: number; remaining:
   const nowTs = Date.now();
 
   for (const item of queue) {
-    // Backoff check: skip items that failed recently (less than 3s * attempts ago)
+    // Jittered exponential backoff: prevent concurrent retry spikes across queued items
     if (item.attempts > 0 && item.lastAttemptTs) {
-      const waitTime = Math.min(3000 * Math.pow(1.5, item.attempts), 60000);
-      if (nowTs - item.lastAttemptTs < waitTime) {
+      const baseWait = Math.min(3000 * Math.pow(1.5, item.attempts), 60000);
+      const jitter = Math.floor(Math.random() * 500);
+      if (nowTs - item.lastAttemptTs < baseWait + jitter) {
         remainingQueue.push(item);
         continue;
       }

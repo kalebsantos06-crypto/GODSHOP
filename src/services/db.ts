@@ -9,6 +9,13 @@ import {
   saveStoredFormalizationState,
   saveStoredPromissoryConfig,
 } from '../lib/promissoryNote';
+import {
+  getCachedLocalJson,
+  primeCachedLocalJson,
+  invalidateCachedLocalJson,
+  runCoalescedRead,
+  invalidateReadCache,
+} from './smartCache';
 
 let authenticatedUserId: string | null = null;
 let lastKnownUserIdFromRows: string | null = null;
@@ -482,11 +489,14 @@ export const recordLocalDelete = (table: string, id: string) => {
   try {
     if (!id) return;
     const key = `db_deleted_${table}`;
-    const existing: string[] = JSON.parse(localStorage.getItem(key) || '[]');
+    const existing = getCachedLocalJson<string[]>(key, []);
     if (!existing.includes(id)) {
-      existing.push(id);
-      localStorage.setItem(key, JSON.stringify(existing));
+      const next = [...existing, id];
+      const serialized = JSON.stringify(next);
+      localStorage.setItem(key, serialized);
+      primeCachedLocalJson(key, serialized, next);
     }
+    invalidateReadCache(table);
   } catch (e) {
     console.warn('Error recording local delete:', e);
   }
@@ -496,9 +506,12 @@ export const clearLocalDeleteRecord = (table: string, id: string) => {
   try {
     if (!id) return;
     const key = `db_deleted_${table}`;
-    const existing: string[] = JSON.parse(localStorage.getItem(key) || '[]');
+    const existing = getCachedLocalJson<string[]>(key, []);
     const filtered = existing.filter(item => item !== id);
-    localStorage.setItem(key, JSON.stringify(filtered));
+    const serialized = JSON.stringify(filtered);
+    localStorage.setItem(key, serialized);
+    primeCachedLocalJson(key, serialized, filtered);
+    invalidateReadCache(table);
   } catch (e) {
     console.warn('Error clearing local delete record:', e);
   }
@@ -506,8 +519,7 @@ export const clearLocalDeleteRecord = (table: string, id: string) => {
 
 export const getLocalDeletedIds = (table: string): string[] => {
   try {
-    const key = `db_deleted_${table}`;
-    return JSON.parse(localStorage.getItem(key) || '[]');
+    return getCachedLocalJson<string[]>(`db_deleted_${table}`, []);
   } catch (e) {
     return [];
   }
@@ -515,13 +527,14 @@ export const getLocalDeletedIds = (table: string): string[] => {
 
 const getLocalData = (table: string): any[] => {
   try {
-    const data = localStorage.getItem(`db_fallback_${table}`);
-    const items: any[] = data ? JSON.parse(data) : [];
+    const items = getCachedLocalJson<any[]>(`db_fallback_${table}`, []);
+    if (!Array.isArray(items) || items.length === 0) return [];
     const deletedIds = getLocalDeletedIds(table);
     if (deletedIds.length > 0) {
-      return items.filter(item => item && item.id && !deletedIds.includes(item.id));
+      const deletedSet = new Set(deletedIds);
+      return items.filter(item => item && item.id && !deletedSet.has(item.id));
     }
-    return items;
+    return [...items];
   } catch (e) {
     console.error(`Error reading local data for ${table}:`, e);
     return [];
@@ -567,12 +580,13 @@ const sanitizeForLocalStorage = (table: string, data: any[]): any[] => {
 const setLocalData = (table: string, data: any[], skipBroadcast = false) => {
   try {
     const sanitized = sanitizeForLocalStorage(table, data);
-    let jsonStr = JSON.stringify(sanitized);
+    let currentData = sanitized;
+    let jsonStr = JSON.stringify(currentData);
     let saved = safeSetLocalStorage(`db_fallback_${table}`, jsonStr);
     
     // If saving failed due to storage limits, try to reduce the amount of data progressively
     if (!saved && sanitized.length > 20) {
-      let currentData = [...sanitized];
+      currentData = [...sanitized];
       while (!saved && currentData.length > 10) {
         // Remove 20% oldest items and try again
         const toRemove = Math.max(5, Math.floor(currentData.length * 0.2));
@@ -581,8 +595,15 @@ const setLocalData = (table: string, data: any[], skipBroadcast = false) => {
         saved = safeSetLocalStorage(`db_fallback_${table}`, jsonStr);
       }
     }
+
+    if (saved) {
+      primeCachedLocalJson(`db_fallback_${table}`, jsonStr, currentData);
+    } else {
+      invalidateCachedLocalJson(`db_fallback_${table}`);
+    }
     
     if (!skipBroadcast) {
+      invalidateReadCache(table);
       broadcastLocalChange(table);
       scheduleCloudPush();
     }
@@ -733,6 +754,13 @@ export const checkD1CloudHealth = async (): Promise<{
 
 export const notifyDataMutation = (table: string, action: 'create' | 'update' | 'delete', item?: any) => {
   try {
+    invalidateReadCache(table);
+    if (table === 'sales') {
+      invalidateReadCache('iphones');
+      invalidateReadCache('consoles');
+      invalidateReadCache('products');
+      if (item?.id) invalidateCachedLocalJson(`inst_payments_${item.id}`);
+    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('device_data_mutated', { detail: { table, action, item } }));
       broadcastLocalChange(table);
@@ -900,7 +928,8 @@ const ALL_APP_TABLES = [
   'suppliers', 'clients', 'iphones', 'consoles', 'prices', 'sales',
   'purchases', 'products', 'product_units', 'fiscal_documents', 'fiscal_configs',
   'gifts', 'gift_purchases', 'gift_dispatches', 'accessory_sales', 'product_photos', 'users',
-  'notes', 'note_checklist_items', 'note_audio', 'warranty_history'
+  'notes', 'note_checklist_items', 'note_audio', 'warranty_history',
+  'collection_history', 'collection_snapshots'
 ];
 
 const STORE_SETTINGS_KEYS = [
@@ -923,6 +952,8 @@ const STORE_SETTINGS_KEYS = [
   'auto_attendant_name',
   'auto_store_phone',
   'auto_pix_info',
+  'godshop_billing_config',
+  'godshop_billing_templates',
   'app_theme',
   'app_logo',
   'app_background'
@@ -1154,8 +1185,13 @@ export const db = {
 
           // Enrich sales with signatures and installment details from public_sales if available
           if (publicSales.length > 0 && supaSales.length > 0) {
+            const publicSalesById = new Map<string, any>();
+            for (const p of publicSales) {
+              if (p?.id) publicSalesById.set(p.id, p);
+              if (p?.sale_id) publicSalesById.set(p.sale_id, p);
+            }
             for (const s of supaSales) {
-              const pub = publicSales.find((p: any) => p.id === s.id || p.sale_id === s.id);
+              const pub = publicSalesById.get(s.id);
               if (pub) {
                 const sigData = pub.signature_data || pub.sale_data?.signatureInfo?.signature_data || pub.sale_data?.signature_data;
                 const sigAt = pub.signed_at || pub.sale_data?.signatureInfo?.signed_at || pub.sale_data?.signed_at;
@@ -1469,6 +1505,11 @@ export const db = {
         }
       }
 
+      if (hasChanged) {
+        invalidateReadCache();
+        invalidateCachedLocalJson();
+      }
+
       if (typeof window !== 'undefined') {
         safeSetLocalStorage('last_cloud_sync_ts', String(Date.now()));
         window.dispatchEvent(new CustomEvent('cloud_sync_completed', { 
@@ -1692,18 +1733,19 @@ export const db = {
     }
   },
   prices: {
-    list: async () => {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('prices:list', async () => {
       try {
         let query = supabase.from('prices').select('*');
         const { data, error } = await query.order('model', { ascending: true });
         if (error) throw error;
         tryCacheUserIdFromRows(data);
 
-        const deletedIds = getLocalDeletedIds('prices');
+        const deletedSet = new Set(getLocalDeletedIds('prices'));
         const local = getLocalData('prices');
         const localMap = new Map(local.map((item: any) => [item.id, item]));
         const merged = (data || [])
-          .filter((dbItem: any) => dbItem && dbItem.id && !deletedIds.includes(dbItem.id))
+          .filter((dbItem: any) => dbItem && dbItem.id && !deletedSet.has(dbItem.id))
           .map((dbItem: any) => {
             const localItem = localMap.get(dbItem.id);
             if (localItem) {
@@ -1711,18 +1753,20 @@ export const db = {
             }
             return dbItem;
           });
+        const mergedIds = new Set(merged.map((m: any) => m.id));
         local.forEach((l: any) => {
-          if (l && l.id && !deletedIds.includes(l.id) && !merged.some((m: any) => m.id === l.id)) {
+          if (l && l.id && !deletedSet.has(l.id) && !mergedIds.has(l.id)) {
             merged.push(l);
           }
         });
 
-        setLocalData('prices', merged);
+        setLocalData('prices', merged, true);
         return merged as PriceTableItem[];
       } catch (err: any) {
         notifyOffline(err);
         return getLocalData('prices') as PriceTableItem[];
       }
+      }, { ttlMs: 5000, bypassCache: options?.bypassCache });
     },
     create: async (data: Omit<PriceTableItem, 'id'>) => {
       const id = generateId();
@@ -1817,15 +1861,17 @@ export const db = {
     }
   },
   iphones: {
-    list: async () => {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('iphones:list', async () => {
       try {
         let items: iPhone[] = [];
         const { data, error } = await supabase.from('iphones').select('*').order('buy_date', { ascending: false });
         if (!error && data && data.length > 0) {
-          const deletedIds = getLocalDeletedIds('iphones');
+          const deletedSet = new Set(getLocalDeletedIds('iphones'));
+          const dataIds = new Set(data.map((d: any) => d.id));
           const local = getLocalData('iphones');
-          const localOnly = local.filter((l: any) => l && l.id && !deletedIds.includes(l.id) && !data.some(d => d.id === l.id));
-          items = [...data.filter(d => !deletedIds.includes(d.id)), ...localOnly];
+          const localOnly = local.filter((l: any) => l && l.id && !deletedSet.has(l.id) && !dataIds.has(l.id));
+          items = [...data.filter(d => !deletedSet.has(d.id)), ...localOnly];
         } else {
           items = getLocalData('iphones');
           if (items.length === 0) {
@@ -1856,7 +1902,7 @@ export const db = {
               ? { ...item, status: 'vendido' as const }
               : item
           );
-          setLocalData('iphones', items);
+          setLocalData('iphones', items, true);
         }
         return items as iPhone[];
       } catch (err: any) {
@@ -1866,11 +1912,12 @@ export const db = {
           const cloud = await cloudApi.fetchTable('iphones');
           if (cloud && cloud.length > 0) {
             local = cloud;
-            setLocalData('iphones', local);
+            setLocalData('iphones', local, true);
           }
         }
         return local as iPhone[];
       }
+      }, { ttlMs: 4000, bypassCache: options?.bypassCache });
     },
     create: async (data: Omit<iPhone, 'id'>) => {
       const id = generateId();
@@ -1911,7 +1958,8 @@ export const db = {
     }
   },
   products: {
-    list: async () => {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('products:list', async () => {
       const getRecordTs = (item: any) => {
         const ts = new Date(item?.updated_at || item?.created_at || 0).getTime();
         return Number.isFinite(ts) ? ts : 0;
@@ -1952,21 +2000,13 @@ export const db = {
       };
 
       try {
-        let supaData: any[] = [];
-        try {
-          const { data, error } = await supabase.from('products').select('*').order('name', { ascending: true });
-          if (!error && data) {
-            supaData = data;
-          }
-        } catch (e) {}
+        const [supaRes, cloudRes] = await Promise.all([
+          Promise.resolve(supabase.from('products').select('*').order('name', { ascending: true })).catch(() => ({ data: null, error: true })),
+          cloudApi.fetchTable('products').catch(() => [])
+        ]);
 
-        let cloudProducts: any[] = [];
-        try {
-          const fetched = await cloudApi.fetchTable('products');
-          if (Array.isArray(fetched)) {
-            cloudProducts = fetched;
-          }
-        } catch (e) {}
+        const supaData = supaRes && !supaRes.error && supaRes.data ? supaRes.data : [];
+        const cloudProducts = Array.isArray(cloudRes) ? cloudRes : [];
 
         const localData = getLocalData('products') || [];
         const deletedSet = new Set<string>(getLocalDeletedIds('products'));
@@ -1985,8 +2025,8 @@ export const db = {
 
         // Also extract products from completed sales so sold products appear in inventory with status 'vendido'
         const salesList = getLocalData('sales') || [];
-        const iphonesList = getLocalData('iphones') || [];
-        const consolesList = getLocalData('consoles') || [];
+        const iphonesById = new Map<string, any>((getLocalData('iphones') || []).map((i: any) => [i.id, i]));
+        const consolesById = new Map<string, any>((getLocalData('consoles') || []).map((c: any) => [c.id, c]));
 
         for (const sale of salesList) {
           if (!sale) continue;
@@ -2000,10 +2040,10 @@ export const db = {
               if (deletedSet.has(prodId)) continue;
               let buyPrice = Number(it.cost_price || 0);
               if (!buyPrice && it.type === 'iphone' && it.id) {
-                const foundIphone = iphonesList.find(i => i.id === it.id);
+                const foundIphone = iphonesById.get(it.id);
                 if (foundIphone) buyPrice = Number(foundIphone.buy_price || 0);
               } else if (!buyPrice && it.type === 'console' && it.id) {
-                const foundConsole = consolesList.find(c => c.id === it.id);
+                const foundConsole = consolesById.get(it.id);
                 if (foundConsole) buyPrice = Number(foundConsole.buy_price || 0);
               }
               if (!buyPrice) buyPrice = Number(sale.buy_price || 0);
@@ -2039,14 +2079,14 @@ export const db = {
             let buyPrice = Number(sale.buy_price || 0);
 
             if (sale.iphone_id) {
-              const foundIphone = iphonesList.find(i => i.id === sale.iphone_id);
+              const foundIphone = iphonesById.get(sale.iphone_id);
               if (foundIphone) {
                 itemName = `${foundIphone.model} ${foundIphone.storage || ''} (${foundIphone.color || ''})`.trim();
                 if (!buyPrice) buyPrice = Number(foundIphone.buy_price || 0);
               }
               cat = 'iPhone';
             } else if (sale.console_id) {
-              const foundConsole = consolesList.find(c => c.id === sale.console_id);
+              const foundConsole = consolesById.get(sale.console_id);
               if (foundConsole) {
                 itemName = `${foundConsole.model} - ${foundConsole.version || ''}`.trim();
                 if (!buyPrice) buyPrice = Number(foundConsole.buy_price || 0);
@@ -2080,12 +2120,13 @@ export const db = {
         }
 
         const merged = Array.from(map.values()).map(normalizeProduct);
-        setLocalData('products', merged);
+        setLocalData('products', merged, true);
         return merged as Product[];
       } catch (err: any) {
         notifyOffline(err);
         return getLocalData('products') as Product[];
       }
+      }, { ttlMs: 4000, bypassCache: options?.bypassCache });
     },
     create: async (data: Omit<Product, 'id'>) => {
       const id = generateId();
@@ -2226,16 +2267,17 @@ export const db = {
   },
   clients: {
 
-    list: async () => {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('clients:list', async () => {
       try {
         let query = supabase.from('clients').select('*');
         const { data, error } = await query.order('name', { ascending: true });
         if (error) throw error;
         tryCacheUserIdFromRows(data);
 
-        const deletedIds = getLocalDeletedIds('clients');
+        const deletedSet = new Set(getLocalDeletedIds('clients'));
         const local = getLocalData('clients');
-        const dbItems = (data || []).filter(d => d && d.id && !deletedIds.includes(d.id));
+        const dbItems = (data || []).filter(d => d && d.id && !deletedSet.has(d.id));
         
         // Merge db items with local items by ID
         const map = new Map<string, Client>();
@@ -2243,7 +2285,7 @@ export const db = {
           map.set(item.id, item);
         }
         for (const item of local) {
-          if (item && item.id && !deletedIds.includes(item.id)) {
+          if (item && item.id && !deletedSet.has(item.id)) {
             const existing = map.get(item.id);
             if (!existing) {
               map.set(item.id, item);
@@ -2261,12 +2303,13 @@ export const db = {
         }
         
         const merged = Array.from(map.values());
-        setLocalData('clients', merged);
+        setLocalData('clients', merged, true);
         return merged as Client[];
       } catch (err: any) {
         notifyOffline(err);
         return getLocalData('clients') as Client[];
       }
+      }, { ttlMs: 5000, bypassCache: options?.bypassCache });
     },
     create: async (data: Omit<Client, 'id'>) => {
       const id = generateId();
@@ -2475,7 +2518,8 @@ export const db = {
     }
   },
   suppliers: {
-    list: async () => {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('suppliers:list', async () => {
       try {
         let query = supabase.from('suppliers').select('*');
         const { data, error } = await query.order('name', { ascending: true });
@@ -2484,13 +2528,15 @@ export const db = {
         
         // Merge with local data to prevent wiping out RLS-fallback items
         const local = getLocalData('suppliers');
-        const merged = [...(data || []), ...local.filter(l => !data?.some(d => d.id === l.id))];
-        setLocalData('suppliers', merged);
+        const remoteIds = new Set((data || []).map((d: any) => d.id));
+        const merged = [...(data || []), ...local.filter(l => !remoteIds.has(l.id))];
+        setLocalData('suppliers', merged, true);
         return merged as Supplier[];
       } catch (err: any) {
         notifyOffline(err);
         return getLocalData('suppliers') as Supplier[];
       }
+      }, { ttlMs: 6000, bypassCache: options?.bypassCache });
     },
     create: async (data: Omit<Supplier, 'id'>) => {
       const id = generateId();
@@ -2611,18 +2657,19 @@ export const db = {
     }
   },
   consoles: {
-    list: async () => {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('consoles:list', async () => {
       try {
         let query = supabase.from('consoles').select('*');
         const { data, error } = await query.order('buy_date', { ascending: false });
         if (error) throw error;
         tryCacheUserIdFromRows(data);
         
-        const deletedIds = getLocalDeletedIds('consoles');
+        const deletedSet = new Set(getLocalDeletedIds('consoles'));
         const local = getLocalData('consoles');
         const localMap = new Map(local.map((item: any) => [item.id, item]));
         const merged = (data || [])
-          .filter((dbItem: any) => dbItem && dbItem.id && !deletedIds.includes(dbItem.id))
+          .filter((dbItem: any) => dbItem && dbItem.id && !deletedSet.has(dbItem.id))
           .map((dbItem: any) => {
             const localItem = localMap.get(dbItem.id);
             if (localItem) {
@@ -2630,8 +2677,9 @@ export const db = {
             }
             return dbItem;
           });
+        const mergedIds = new Set(merged.map((m: any) => m.id));
         local.forEach((l: any) => {
-          if (l && l.id && !deletedIds.includes(l.id) && !merged.some((m: any) => m.id === l.id)) {
+          if (l && l.id && !deletedSet.has(l.id) && !mergedIds.has(l.id)) {
             merged.push(l);
           }
         });
@@ -2657,12 +2705,13 @@ export const db = {
             : c
         );
 
-        setLocalData('consoles', normalizedMerged);
+        setLocalData('consoles', normalizedMerged, true);
         return normalizedMerged as Console[];
       } catch (err: any) {
         notifyOffline(err);
         return getLocalData('consoles') as Console[];
       }
+      }, { ttlMs: 4000, bypassCache: options?.bypassCache });
     },
     create: async (data: Omit<Console, 'id'>) => {
       const id = generateId();
@@ -2833,7 +2882,8 @@ export const db = {
     }
   },
   sales: {
-    list: async () => {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('sales:list', async () => {
       try {
         let supaData: any[] = [];
         let cloudSales: any[] = [];
@@ -2862,11 +2912,14 @@ export const db = {
 
         const data = supaData;
         
-        // Enrich data immediately with cloud & localData cache (including signature_data, installment_frequency, and payment metadata)
+        // Enrich data immediately with cloud & localData cache using O(1) Maps
         const localDataCache = getLocalData('sales');
+        const localSalesMap = new Map<string, any>(localDataCache.map((item: any) => [item.id, item]));
+        const dataById = new Map<string, any>();
         if (data) {
           for (const row of data) {
-            const localItem = localDataCache.find(item => item.id === row.id);
+            if (row?.id) dataById.set(row.id, row);
+            const localItem = localSalesMap.get(row.id);
             const cloudItem = cloudSalesMap.get(row.id);
             if (localItem || cloudItem) {
               if (!row.signature_data) row.signature_data = localItem?.signature_data || cloudItem?.signature_data;
@@ -2877,18 +2930,6 @@ export const db = {
               row.installment_frequency = bestFreq;
               row.installments = resolveBestInstallments(row.id, cloudItem, localItem, row);
             }
-          }
-        }
-
-        // --- Signature Sync Logic ---
-        if (data) {
-          let repaired = false;
-          for (const s of data) {
-            const name = (s.client_name || s.client?.name || '').toLowerCase();
-            const model = (s.iphone_id || s.console_id || '').toLowerCase();
-          }
-          if (repaired) {
-            setLocalData('sales', data);
           }
         }
 
@@ -2930,7 +2971,7 @@ export const db = {
                   const sigPhoto = sig.client_photo || sig.sale_data?.client_photo || sig.sale_data?.signatureInfo?.client_photo || sig.sale_data?.client?.foto_cliente_url;
                   const sigPhotoAt = sig.client_photo_captured_at || sig.sale_data?.client_photo_captured_at || sig.sale_data?.signatureInfo?.client_photo_captured_at || sig.sale_data?.client?.foto_cliente_capturada_em;
 
-                  const rowToUpdate = (data || []).find(s => s.id === targetSaleId);
+                  const rowToUpdate = dataById.get(targetSaleId);
                   const pubFreq = normalizeInstallmentFrequency(sig.sale_data?.sale?.installment_frequency);
                   const pubFirstDate = sig.sale_data?.sale?.first_installment_date;
                   const pubInstCount = Math.round(Number(sig.sale_data?.sale?.installments || 0));
@@ -3035,7 +3076,7 @@ export const db = {
                   const sigPhoto = json?.client_photo || json?.sale_data?.client_photo || json?.sale_data?.signatureInfo?.client_photo || json?.client?.foto_cliente_url;
                   const sigPhotoAt = json?.client_photo_captured_at || json?.sale_data?.client_photo_captured_at || json?.sale_data?.signatureInfo?.client_photo_captured_at || json?.client?.foto_cliente_capturada_em;
 
-                  const rowToUpdate = (data || []).find(s => s.id === saleId);
+                  const rowToUpdate = dataById.get(saleId);
                   if (sigData || sigAt || sigPhoto) {
                     if (rowToUpdate) {
                       if (sigData) rowToUpdate.signature_data = sigData;
@@ -3072,14 +3113,15 @@ export const db = {
         // -----------------------------
         
         // Merge Supabase rows with local fallback cache
-        const deletedIds = getLocalDeletedIds('sales');
+        const deletedSet = new Set(getLocalDeletedIds('sales'));
         const localData = getLocalData('sales');
+        const finalLocalMap = new Map<string, any>(localData.map((item: any) => [item.id, item]));
         
         // 1. Start with database items and enrich them with cloud & local data (canonical)
         const enrichedFromDb = (data || [])
-          .filter(row => row && row.id && !deletedIds.includes(row.id))
+          .filter(row => row && row.id && !deletedSet.has(row.id))
           .map(row => {
-            const localItem = localData.find(item => item.id === row.id);
+            const localItem = finalLocalMap.get(row.id);
             const cloudItem = cloudSalesMap.get(row.id);
             const instPaid = (row.installments_paid !== undefined && row.installments_paid !== null)
               ? row.installments_paid
@@ -3182,9 +3224,9 @@ export const db = {
         // 2. Add cloud-only and local-only items (those not yet in the database, e.g. RLS fallbacks)
         const existingDbIds = new Set(enrichedFromDb.map(d => d.id));
         const cloudOnly = cloudSales
-          .filter(c => c && c.id && !deletedIds.includes(c.id) && !existingDbIds.has(c.id))
+          .filter(c => c && c.id && !deletedSet.has(c.id) && !existingDbIds.has(c.id))
           .map(c => {
-            const localItem = localData.find(l => l.id === c.id);
+            const localItem = finalLocalMap.get(c.id);
             const cTime = getSaleTimestamp(c);
             const lTime = getSaleTimestamp(localItem);
             const merged = localItem
@@ -3202,7 +3244,7 @@ export const db = {
             };
           });
         const cloudAndDbIds = new Set([...Array.from(existingDbIds), ...cloudOnly.map(c => c.id)]);
-        const localOnly = localData.filter(l => l && l.id && !deletedIds.includes(l.id) && !cloudAndDbIds.has(l.id));
+        const localOnly = localData.filter(l => l && l.id && !deletedSet.has(l.id) && !cloudAndDbIds.has(l.id));
         const mergedData = [...enrichedFromDb, ...cloudOnly, ...localOnly].sort((a: any, b: any) => {
           const dateA = new Date(a?.sale_date || a?.created_at || 0).getTime();
           const dateB = new Date(b?.sale_date || b?.created_at || 0).getTime();
@@ -3224,6 +3266,7 @@ export const db = {
         const localList = getLocalData('sales') as Sale[];
         return (localList || []).map((s: any) => normalizeKnownSaleRecord(s));
       }
+      }, { ttlMs: 4000, bypassCache: options?.bypassCache });
     },
     create: async (data: Omit<Sale, 'id'>) => {
       const id = generateId();
@@ -4468,6 +4511,136 @@ export const db = {
       }
       const local = getLocalData('note_audio');
       setLocalData('note_audio', local.filter(i => i.id !== id));
+    }
+  },
+
+  collection_history: {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('collection_history:list', async () => {
+      const local = getLocalData('collection_history');
+      try {
+        const remote = await cloudApi.fetchTable('collection_history');
+        if (Array.isArray(remote) && remote.length > 0) {
+          const map = new Map<string, any>();
+          for (const item of local) {
+            if (item?.id) map.set(item.id, item);
+          }
+          for (const item of remote) {
+            if (!item?.id) continue;
+            const ex = map.get(item.id);
+            const exTime = new Date(ex?.updated_at || ex?.created_at || 0).getTime();
+            const inTime = new Date(item.updated_at || item.created_at || 0).getTime();
+            if (!ex || inTime >= exTime) {
+              map.set(item.id, { ...(ex || {}), ...item });
+            }
+          }
+          const merged = Array.from(map.values()).sort(
+            (a: any, b: any) =>
+              new Date(b.initiated_at || b.created_at || 0).getTime() -
+              new Date(a.initiated_at || a.created_at || 0).getTime()
+          );
+          setLocalData('collection_history', merged, true);
+          return merged;
+        }
+      } catch {
+        // Offline / local fallback
+      }
+      return [...local].sort(
+        (a: any, b: any) =>
+          new Date(b.initiated_at || b.created_at || 0).getTime() -
+          new Date(a.initiated_at || a.created_at || 0).getTime()
+      );
+      }, { ttlMs: 4000, bypassCache: options?.bypassCache });
+    },
+    create: async (data: any) => {
+      const id = data?.id || generateId();
+      const now = new Date().toISOString();
+      const userId = await getCurrentUserId().catch(() => null);
+      const record = {
+        ...data,
+        id,
+        user_id: data?.user_id || userId || '',
+        initiated_at: data?.initiated_at || now,
+        created_at: data?.created_at || now,
+        updated_at: now
+      };
+      const local = getLocalData('collection_history');
+      setLocalData('collection_history', [record, ...local.filter((i: any) => i?.id !== id)]);
+      cloudApi.upsertItem('collection_history', record);
+      notifyDataMutation('collection_history', 'create', record);
+      return record;
+    },
+    update: async (id: string, data: any) => {
+      const now = new Date().toISOString();
+      const local = getLocalData('collection_history');
+      const existing = local.find((i: any) => i?.id === id) || {};
+      const updated = {
+        ...existing,
+        ...data,
+        id,
+        updated_at: now
+      };
+      setLocalData(
+        'collection_history',
+        local.map((i: any) => (i?.id === id ? updated : i))
+      );
+      cloudApi.upsertItem('collection_history', updated);
+      notifyDataMutation('collection_history', 'update', updated);
+      return updated;
+    }
+  },
+
+  collection_snapshots: {
+    list: async (options?: { bypassCache?: boolean }) => {
+      return runCoalescedRead('collection_snapshots:list', async () => {
+      const local = getLocalData('collection_snapshots');
+      try {
+        const remote = await cloudApi.fetchTable('collection_snapshots');
+        if (Array.isArray(remote) && remote.length > 0) {
+          const map = new Map<string, any>();
+          for (const item of local) {
+            if (item?.id) map.set(item.id, item);
+          }
+          for (const item of remote) {
+            if (!item?.id) continue;
+            const ex = map.get(item.id);
+            const exTime = new Date(ex?.updated_at || ex?.created_at || 0).getTime();
+            const inTime = new Date(item.updated_at || item.created_at || 0).getTime();
+            if (!ex || inTime >= exTime) {
+              map.set(item.id, { ...(ex || {}), ...item });
+            }
+          }
+          const merged = Array.from(map.values());
+          setLocalData('collection_snapshots', merged, true);
+          return merged;
+        }
+      } catch {
+        // Offline / local fallback
+      }
+      return local;
+      }, { ttlMs: 4000, bypassCache: options?.bypassCache });
+    },
+    upsert: async (data: any) => {
+      const now = new Date().toISOString();
+      const id = data?.id || `${data.sale_id}_inst_${data.installment_index}`;
+      const local = getLocalData('collection_snapshots');
+      const existing = local.find((i: any) => i?.id === id);
+      const userId = await getCurrentUserId().catch(() => null);
+      const record = {
+        ...(existing || {}),
+        ...data,
+        id,
+        user_id: data?.user_id || existing?.user_id || userId || '',
+        created_at: existing?.created_at || data?.created_at || now,
+        updated_at: now
+      };
+      const nextList = existing
+        ? local.map((i: any) => (i?.id === id ? record : i))
+        : [...local, record];
+      setLocalData('collection_snapshots', nextList);
+      cloudApi.upsertItem('collection_snapshots', record);
+      notifyDataMutation('collection_snapshots', existing ? 'update' : 'create', record);
+      return record;
     }
   },
 

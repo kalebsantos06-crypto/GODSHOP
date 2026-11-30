@@ -1,12 +1,13 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
 import { getBaseUrl, copyToClipboard } from '../utils/url';
 import { db } from '../services/db';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { DollarSign, Smartphone, ShoppingCart, TrendingUp, RefreshCw, Sparkles, Quote, Database, Coins, Package, ShieldCheck, MessageSquare, Zap, UserCheck, Check, FileCheck } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import StatCard from '../components/shared/StatCard';
 import { formatBRL } from '../lib/formatCurrency';
+
+const DashboardMonthlyChart = lazy(() => import('../components/DashboardMonthlyChart'));
 import { format, startOfMonth, endOfMonth, eachMonthOfInterval, subMonths } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { calculateReceivablesSummary, parseLocalDate, safeFormatDate, getSaleNotifications } from '../lib/dateUtils';
@@ -160,7 +161,17 @@ export default function Dashboard() {
     };
   }, [queryClient, refetchPendingRemote]);
 
-  // 2. Logic and Memoized values
+  // 2. Logic and Memoized O(1) Lookup Indexes
+  const iphonesById = useMemo(() => new Map((iphones || []).map(i => [i.id, i])), [iphones]);
+  const consolesById = useMemo(() => new Map((consoles || []).map(c => [c.id, c])), [consoles]);
+  const productsById = useMemo(() => new Map((products || []).map(p => [p.id, p])), [products]);
+  const clientsById = useMemo(() => new Map((clients || []).map(c => [c.id, c])), [clients]);
+
+  const { attendantName: cachedAttendantName, pixInfo: cachedPixInfo } = useMemo(() => ({
+    attendantName: localStorage.getItem('auto_attendant_name') || 'Karen',
+    pixInfo: localStorage.getItem('auto_pix_info') || 'Chave Pix (Celular/Telefone): 13036942637\nNome: Kaleb dos Santos Gonçalves',
+  }), []);
+
   const soldDeviceIds = useMemo(() => {
     const ids = new Set<string>();
     for (const s of (sales || [])) {
@@ -226,8 +237,12 @@ export default function Dashboard() {
            availableConsoles.reduce((sum, c) => sum + (Number(c.buy_price) || 0), 0) +
            availableProducts.reduce((sum, p) => sum + (Number(p.buy_price || p.cost_price) || 0), 0);
   }, [availableIphones, availableConsoles, availableProducts]);
-  const signedSales = useMemo(() => sales.filter(s => s.signature_data || s.signed_at).length, [sales]);
-  const pendingSales = sales.length - signedSales;
+  const pendingSignatureSales = useMemo(
+    () => sales.filter(s => !s.signature_data && !s.signed_at),
+    [sales]
+  );
+  const pendingSales = pendingSignatureSales.length;
+  const signedSales = sales.length - pendingSales;
   const signatureRate = sales.length ? (signedSales / sales.length) * 100 : 0;
 
   const profitPreview = useMemo(() => {
@@ -236,18 +251,18 @@ export default function Dashboard() {
       if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
         label = sale.items.map((it: any) => it.name).join(' + ');
       } else if (sale.iphone_id) {
-        const item = iphones.find(i => i.id === sale.iphone_id);
+        const item = iphonesById.get(sale.iphone_id);
         label = item ? `${item.model} ${item.storage}` : 'iPhone';
       } else if (sale.console_id) {
-        const item = consoles.find(c => c.id === sale.console_id);
+        const item = consolesById.get(sale.console_id);
         label = item ? `${item.model} ${item.version}` : 'Console';
       } else if (sale.product_id) {
-        const item = products.find(p => p.id === sale.product_id);
+        const item = productsById.get(sale.product_id);
         label = item ? item.name : 'Produto';
       } else if (sale.item_name) {
         label = sale.item_name;
       }
-      const client = clients.find(c => c.id === sale.client_id);
+      const client = sale.client_id ? clientsById.get(sale.client_id) : undefined;
       const clientDisplay = client ? `${client.name.split(' ')[0]} (${label})` : label;
       return {
         label: clientDisplay,
@@ -255,7 +270,7 @@ export default function Dashboard() {
         sublabel: safeFormatDate(sale.sale_date, 'dd/MM')
       };
     });
-  }, [sales, iphones, consoles, products, clients]);
+  }, [sales, iphones, consoles, products, iphonesById, consolesById, productsById, clientsById]);
 
   const revenuePreview = useMemo(() => {
     return sales.slice(0, 3).map(sale => {
@@ -263,18 +278,18 @@ export default function Dashboard() {
       if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
         label = sale.items.map((it: any) => it.name).join(' + ');
       } else if (sale.iphone_id) {
-        const item = iphones.find(i => i.id === sale.iphone_id);
+        const item = iphonesById.get(sale.iphone_id);
         label = item ? `${item.model} ${item.storage}` : 'iPhone';
       } else if (sale.console_id) {
-        const item = consoles.find(c => c.id === sale.console_id);
+        const item = consolesById.get(sale.console_id);
         label = item ? `${item.model} ${item.version}` : 'Console';
       } else if (sale.product_id) {
-        const item = products.find(p => p.id === sale.product_id);
+        const item = productsById.get(sale.product_id);
         label = item ? item.name : 'Produto';
       } else if (sale.item_name) {
         label = sale.item_name;
       }
-      const client = clients.find(c => c.id === sale.client_id);
+      const client = sale.client_id ? clientsById.get(sale.client_id) : undefined;
       const clientDisplay = client ? `${client.name.split(' ')[0]} (${label})` : label;
       return {
         label: clientDisplay,
@@ -282,7 +297,7 @@ export default function Dashboard() {
         sublabel: safeFormatDate(sale.sale_date, 'dd/MM')
       };
     });
-  }, [sales, iphones, consoles, products, clients]);
+  }, [sales, iphonesById, consolesById, productsById, clientsById]);
 
   const stockCostPreview = useMemo(() => {
     const items = [
@@ -306,18 +321,18 @@ export default function Dashboard() {
       if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
         label = sale.items.map((it: any) => it.name).join(' + ');
       } else if (sale.iphone_id) {
-        const item = iphones.find(i => i.id === sale.iphone_id);
+        const item = iphonesById.get(sale.iphone_id);
         label = item ? `${item.model}` : 'iPhone';
       } else if (sale.console_id) {
-        const item = consoles.find(c => c.id === sale.console_id);
+        const item = consolesById.get(sale.console_id);
         label = item ? `${item.model}` : 'Console';
       } else if (sale.product_id) {
-        const item = products.find(p => p.id === sale.product_id);
+        const item = productsById.get(sale.product_id);
         label = item ? item.name : 'Produto';
       } else if (sale.item_name) {
         label = sale.item_name;
       }
-      const client = clients.find(c => c.id === sale.client_id);
+      const client = sale.client_id ? clientsById.get(sale.client_id) : undefined;
       const clientDisplay = client ? `${client.name.split(' ')[0]} (${label})` : label;
       return {
         label: clientDisplay,
@@ -325,7 +340,7 @@ export default function Dashboard() {
         sublabel: sale.payment_method
       };
     });
-  }, [sales, iphones, consoles, products, clients]);
+  }, [sales, iphonesById, consolesById, productsById, clientsById]);
 
   const stockPreview = useMemo(() => {
     const items = [
@@ -343,22 +358,23 @@ export default function Dashboard() {
       }));
   }, [availableIphones, availableConsoles, availableProducts]);
 
+  // Single-pass O(Sales) aggregation replacing nested O(Models * Sales * Devices) loops
   const avgProfitPreview = useMemo(() => {
-    const models = Array.from(new Set([...iphones, ...consoles].map(i => i.model).filter(Boolean)));
-    return models
-      .map(model => {
-        const modelSales = sales.filter(s => {
-          const item = s.iphone_id ? iphones.find(i => i.id === s.iphone_id) : consoles.find(c => c.id === s.console_id);
-          return item?.model === model;
-        });
-        if (modelSales.length === 0) return null;
-        const profit = modelSales.reduce((sum, s) => {
-          const p = db.getProfit(s, iphones, consoles, products);
-          return sum + (isNaN(p) ? 0 : p);
-        }, 0);
-        return { model, avg: profit / modelSales.length };
-      })
-      .filter((item): item is { model: string; avg: number } => item !== null && !isNaN(item.avg))
+    const statsByModel = new Map<string, { sum: number; count: number }>();
+    for (const s of (sales || [])) {
+      if (!s) continue;
+      const dev = s.iphone_id ? iphonesById.get(s.iphone_id) : (s.console_id ? consolesById.get(s.console_id) : undefined);
+      const model = dev?.model;
+      if (!model) continue;
+      const p = db.getProfit(s, iphones, consoles, products);
+      const prev = statsByModel.get(model) || { sum: 0, count: 0 };
+      prev.sum += isNaN(p) ? 0 : p;
+      prev.count += 1;
+      statsByModel.set(model, prev);
+    }
+    return Array.from(statsByModel.entries())
+      .map(([model, st]) => ({ model, avg: st.sum / st.count }))
+      .filter((item) => !isNaN(item.avg))
       .sort((a, b) => b.avg - a.avg)
       .slice(0, 3)
       .map(item => ({
@@ -366,7 +382,7 @@ export default function Dashboard() {
         value: formatBRL(item.avg),
         sublabel: 'Média por modelo'
       }));
-  }, [iphones, consoles, products, sales]);
+  }, [iphones, consoles, products, sales, iphonesById, consolesById]);
 
   const monthlyData = useMemo(() => {
     try {
@@ -376,23 +392,27 @@ export default function Dashboard() {
         end: startOfMonth(now),
       });
 
-      return months.map(month => {
-        const monthStart = startOfMonth(month);
-        const monthEnd = endOfMonth(month);
-        const monthSales = (sales || []).filter(s => {
-          if (!s || !s.sale_date) return false;
-          const d = parseLocalDate(s.sale_date);
-          return !isNaN(d.getTime()) && d >= monthStart && d <= monthEnd;
-        });
-        const profit = monthSales.reduce((sum, sale) => {
-          const p = db.getProfit(sale, iphones, consoles, products);
-          return sum + (isNaN(p) ? 0 : p);
-        }, 0);
-        return {
-          name: safeFormatDate(month, 'MMM', { locale: ptBR }),
-          lucro: isNaN(profit) ? 0 : profit,
-        };
-      });
+      const totalsByMonth = months.map((m) => ({
+        startMs: startOfMonth(m).getTime(),
+        endMs: endOfMonth(m).getTime(),
+        name: safeFormatDate(m, 'MMM', { locale: ptBR }),
+        lucro: 0,
+      }));
+
+      for (const sale of (sales || [])) {
+        if (!sale || !sale.sale_date) continue;
+        const dMs = parseLocalDate(sale.sale_date).getTime();
+        if (isNaN(dMs)) continue;
+        for (const bucket of totalsByMonth) {
+          if (dMs >= bucket.startMs && dMs <= bucket.endMs) {
+            const p = db.getProfit(sale, iphones, consoles, products);
+            if (!isNaN(p)) bucket.lucro += p;
+            break;
+          }
+        }
+      }
+
+      return totalsByMonth.map(({ name, lucro }) => ({ name, lucro }));
     } catch (e) {
       return [];
     }
@@ -875,8 +895,8 @@ export default function Dashboard() {
                         diffClass = 'text-muted-foreground';
                       }
 
-                      const attendantName = localStorage.getItem('auto_attendant_name') || 'Karen';
-                      const pixInfo = localStorage.getItem('auto_pix_info') || 'Chave Pix (Celular/Telefone): 13036942637\nNome: Kaleb dos Santos Gonçalves';
+                      const attendantName = cachedAttendantName;
+                      const pixInfo = cachedPixInfo;
 
                       return (
                         <div key={inst.id} className="flex items-center justify-between p-2 rounded bg-muted/30 border border-border/50 text-xs">
@@ -973,8 +993,8 @@ export default function Dashboard() {
                 <div className="pt-3 border-t">
                   <h4 className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2">Aguardando Cliente:</h4>
                   <div className="space-y-2 max-h-[160px] overflow-y-auto pr-1 custom-scrollbar">
-                    {sales.filter(s => !s.signature_data && !s.signed_at).slice(0, 5).map(sale => {
-                      const client = clients.find(c => c.id === sale.client_id);
+                    {pendingSignatureSales.slice(0, 5).map(sale => {
+                      const client = sale.client_id ? clientsById.get(sale.client_id) : undefined;
                       return (
                         <div key={sale.id} className="flex items-center justify-between p-2 rounded bg-muted/30 border border-border/50">
                           <div className="flex flex-col">
@@ -1024,37 +1044,9 @@ export default function Dashboard() {
           </CardTitle>
         </CardHeader>
         <CardContent className="pt-6">
-          <div className="w-full min-h-[300px]">
-            <ResponsiveContainer width="100%" height={300}>
-              <BarChart data={monthlyData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" vertical={false} />
-                <XAxis 
-                  dataKey="name" 
-                  tick={{ fontSize: 12, fill: 'hsl(var(--muted-foreground))' }} 
-                  axisLine={false}
-                  tickLine={false}
-                  dy={10}
-                />
-                <YAxis 
-                  tick={{ fontSize: 12, fill: 'hsl(var(--muted-foreground))' }} 
-                  tickFormatter={(v) => `R$ ${v}`} 
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <Tooltip
-                  formatter={(value: number) => [formatBRL(value), 'Lucro']}
-                  contentStyle={{
-                    backgroundColor: 'hsl(var(--card))',
-                    border: '1px solid hsl(var(--border))',
-                    borderRadius: '8px',
-                    color: 'hsl(var(--card-foreground))'
-                  }}
-                  cursor={{ fill: 'hsl(var(--muted))' }}
-                />
-                <Bar dataKey="lucro" fill="hsl(var(--primary))" radius={[4, 4, 0, 0]} maxBarSize={50} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          <Suspense fallback={<div className="w-full h-[300px] rounded-xl bg-muted/20 animate-pulse flex items-center justify-center text-xs text-muted-foreground">Carregando gráfico...</div>}>
+            <DashboardMonthlyChart data={monthlyData} />
+          </Suspense>
         </CardContent>
       </Card>
     </div>

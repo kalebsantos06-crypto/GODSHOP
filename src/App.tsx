@@ -82,6 +82,7 @@ const Settings = lazyWithRetry(() => import('./pages/Settings'));
 const UsersPage = lazyWithRetry(() => import('./pages/Users'));
 const Notes = lazyWithRetry(() => import('./pages/Notes'));
 const ProfitManagement = lazyWithRetry(() => import('./pages/ProfitManagement'));
+const Collections = lazyWithRetry(() => import('./pages/Collections'));
 const FiscalHub = lazyWithRetry(() => import('./pages/fiscal/FiscalHub'));
 
 // High performance Query Client configuration with intelligent caching
@@ -163,6 +164,7 @@ function AppContent() {
       '/gifts': 'GODSHOP | Brindes & Acessórios',
       '/sales': 'GODSHOP | Registro de Vendas',
       '/profits': 'GODSHOP | Gestão dos Lucros',
+      '/collections': 'GODSHOP | Cobrança & Inadimplência',
       '/clients': 'GODSHOP | Clientes',
       '/suppliers': 'GODSHOP | Fornecedores',
       '/prices': 'GODSHOP | Tabela de Preços',
@@ -201,8 +203,9 @@ function AppContent() {
     }
   }, [location.pathname, navigate]);
 
-  // Initialize Supabase Real-time synchronization shortly after first paint (dynamic import keeps boot ultra-light)
+  // Initialize Supabase Real-time synchronization shortly after first paint (only when authenticated)
   useEffect(() => {
+    if (!isAuthenticated) return;
     let cleanup: (() => void) | null = null;
     let active = true;
     const timer = setTimeout(async () => {
@@ -220,10 +223,11 @@ function AppContent() {
       clearTimeout(timer);
       if (cleanup) cleanup();
     };
-  }, []);
+  }, [isAuthenticated]);
 
-  // Multi-device Cloud Sync & Background Execution Engine (APK & Desktop) - dynamically loaded post-mount
+  // Multi-device Cloud Sync & Background Execution Engine (APK & Desktop) - only when authenticated
   useEffect(() => {
+    if (!isAuthenticated) return;
     let isSubscribed = true;
     let isSyncing = false;
     let unbindQueueReplay: (() => void) | null = null;
@@ -326,7 +330,7 @@ function AppContent() {
         document.removeEventListener('visibilitychange', handleFocusOrActivity);
       }
     };
-  }, []);
+  }, [isAuthenticated]);
 
   return (
     <>
@@ -345,6 +349,7 @@ function AppContent() {
                 <Route path="gifts" element={<GiftsAndAccessories />} />
                 <Route path="sales" element={<Sales />} />
                 <Route path="profits" element={<ProfitManagement />} />
+                <Route path="collections" element={<Collections />} />
                 <Route path="invoices" element={<Invoices />} />
                 <Route path="prices" element={<PriceTable />} />
                 <Route path="notes" element={<Notes />} />

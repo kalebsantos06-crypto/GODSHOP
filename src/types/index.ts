@@ -423,3 +423,130 @@ export interface NoteAudio {
   created_at: string;
 }
 
+export type BillingMessageTemplateKey =
+  | 'before_due'
+  | 'due_today'
+  | 'after_tolerance'
+  | 'detailed_overdue'
+  | 'prolonged_overdue'
+  | 'payment_confirmed';
+
+export interface BillingTemplateConfig {
+  key: BillingMessageTemplateKey;
+  label: string;
+  description: string;
+  body: string;
+  updated_at?: string;
+}
+
+export interface BillingConfig {
+  enabled: boolean;
+  toleranceDays: number;
+  lateFeePercent: number;
+  dailyInterestPercent: number;
+  interestMode: 'simple';
+  baseCalculation: 'original_installment';
+  preventDuplicateCharges: boolean;
+  prolongedOverdueDays: number;
+  pixKey: string;
+  paymentInstructions: string;
+  updated_at?: string;
+}
+
+export type InstallmentChargeStatus =
+  | 'paid'
+  | 'upcoming'
+  | 'due_today'
+  | 'within_tolerance'
+  | 'overdue'
+  | 'prolonged_overdue';
+
+export interface InstallmentBillingCalculation {
+  id: string;
+  saleId: string;
+  installmentIndex: number;
+  totalInstallments: number;
+  clientId: string;
+  clientName: string;
+  clientPhone: string;
+  productName: string;
+  dueDate: string;
+  originalAmount: number;
+  paidAmount: number;
+  pendingPrincipal: number;
+  daysOverdue: number;
+  daysUntilDue: number;
+  toleranceDays: number;
+  chargeableDays: number;
+  lateFeeAmount: number;
+  dailyInterestAmount: number;
+  dailyInterestRateApplied: number;
+  lateFeePercentApplied: number;
+  updatedTotal: number;
+  status: InstallmentChargeStatus;
+  chargesApplied: boolean;
+  frozen: boolean;
+  frozenAt?: string;
+  snapshotId?: string;
+  recommendedTemplate: BillingMessageTemplateKey;
+  saleRef: any;
+  clientRef: any;
+}
+
+export type CollectionLogStatus =
+  | 'opened_whatsapp'
+  | 'copied'
+  | 'sent_confirmed'
+  | 'payment_confirmed'
+  | 'cancelled';
+
+export interface CollectionHistoryRecord {
+  id: string;
+  sale_id: string;
+  installment_index: number;
+  client_id: string;
+  client_name: string;
+  client_phone?: string;
+  product_name: string;
+  due_date: string;
+  days_overdue: number;
+  original_amount: number;
+  late_fee_amount: number;
+  interest_amount: number;
+  updated_amount_at_charge: number;
+  template_key: BillingMessageTemplateKey | 'custom';
+  message_used: string;
+  channel: 'whatsapp_link' | 'clipboard' | 'webhook' | 'payment_confirmation';
+  status: CollectionLogStatus;
+  initiated_by_id: string;
+  initiated_by_name: string;
+  initiated_at: string;
+  sent_confirmed_at?: string;
+  sent_confirmed_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InstallmentChargeSnapshot {
+  id: string;
+  sale_id: string;
+  installment_index: number;
+  due_date: string;
+  original_amount: number;
+  paid_amount: number;
+  late_fee_applied: number;
+  interest_applied: number;
+  total_charged: number;
+  days_overdue_at_freeze: number;
+  tolerance_days_applied: number;
+  late_fee_percent_applied: number;
+  daily_interest_percent_applied: number;
+  frozen: boolean;
+  frozen_reason?: 'payment_confirmed' | 'manual_freeze' | 'charge_logged';
+  frozen_at?: string;
+  payment_confirmed_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+

@@ -61,6 +61,8 @@ function buildStatsSignature(stats: any): string {
     a: Number(stats.accessory_sales || 0),
     pp: Number(stats.product_photos || 0),
     cp: Number(stats.custom_payments || 0),
+    ch: Number(stats.collection_history || 0),
+    cs: Number(stats.collection_snapshots || 0),
     hs: Boolean(stats.has_settings)
   });
 }
@@ -87,7 +89,9 @@ function invalidateAllAppQueries(queryClient: QueryClient) {
     'product_photos',
     'notes',
     'systemUsers',
-    'warranty_history'
+    'warranty_history',
+    'collection_history',
+    'collection_snapshots'
   ];
   for (const key of keys) {
     queryClient.invalidateQueries({ queryKey: [key] });

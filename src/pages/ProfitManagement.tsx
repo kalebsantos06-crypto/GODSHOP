@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useEffect, Suspense, lazy } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
@@ -20,16 +20,9 @@ import {
   FileText,
   Layers,
 } from 'lucide-react';
-import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  Legend,
-} from 'recharts';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+
+const ProfitChartPanel = lazy(() => import('../components/ProfitChartPanel'));
 import {
   startOfMonth,
   endOfMonth,
@@ -94,8 +87,14 @@ export default function ProfitManagement() {
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 250);
   const [sortBy, setSortBy] = useState<SortField>('date');
+  const [visibleLimit, setVisibleLimit] = useState(50);
   const [isSyncing, setIsSyncing] = useState(false);
+
+  useEffect(() => {
+    setVisibleLimit(50);
+  }, [period, categoryFilter, statusFilter, debouncedSearchTerm, sortBy]);
 
   const [monthlyGoal, setMonthlyGoal] = useState<number>(() => {
     try {
@@ -182,6 +181,9 @@ export default function ProfitManagement() {
   };
 
   const enrichedSales = useMemo<EnrichedSaleRow[]>(() => {
+    const iphonesById = new Map<string, any>((iphones || []).map((i: any) => [i.id, i]));
+    const consolesById = new Map<string, any>((consoles || []).map((c: any) => [c.id, c]));
+    const productsById = new Map<string, any>((products || []).map((p: any) => [p.id, p]));
     return (sales || [])
       .filter((s: any) => Boolean(s))
       .map((sale: any) => {
@@ -216,17 +218,17 @@ export default function ProfitManagement() {
             categoryLabel = 'Produto';
           }
         } else if (sale.iphone_id) {
-          const iphone = iphones.find((i: any) => i.id === sale.iphone_id);
+          const iphone = iphonesById.get(sale.iphone_id);
           itemName = iphone ? `${iphone.model} ${iphone.storage || ''}`.trim() : itemName;
           category = 'iphone';
           categoryLabel = 'iPhone';
         } else if (sale.console_id) {
-          const con = consoles.find((c: any) => c.id === sale.console_id);
+          const con = consolesById.get(sale.console_id);
           itemName = con ? `${con.model} ${con.version || ''}`.trim() : itemName;
           category = 'console';
           categoryLabel = 'Eletrônico';
         } else if (sale.product_id) {
-          const prod = products.find((p: any) => p.id === sale.product_id);
+          const prod = productsById.get(sale.product_id);
           itemName = prod ? prod.name : itemName;
           category = 'product';
           categoryLabel = prod?.category || 'Produto';
@@ -276,7 +278,7 @@ export default function ProfitManagement() {
   }, [sales, clients, iphones, consoles, products]);
 
   const filteredRows = useMemo(() => {
-    const query = searchTerm.trim().toLowerCase();
+    const query = debouncedSearchTerm.trim().toLowerCase();
     const filtered = enrichedSales.filter((row) => {
       if (!isDateInPeriod(row.saleDate, period)) return false;
       if (categoryFilter !== 'all' && row.category !== categoryFilter) return false;
@@ -304,7 +306,12 @@ export default function ProfitManagement() {
           return b.saleDate.getTime() - a.saleDate.getTime();
       }
     });
-  }, [enrichedSales, period, categoryFilter, statusFilter, searchTerm, sortBy]);
+  }, [enrichedSales, period, categoryFilter, statusFilter, debouncedSearchTerm, sortBy]);
+
+  const visibleRows = useMemo(
+    () => filteredRows.slice(0, visibleLimit),
+    [filteredRows, visibleLimit]
+  );
 
   const filteredAccessorySales = useMemo(
     () => (accessorySales || []).filter((a) => isDateInPeriod(a.sale_date || a.created_at, period)),
@@ -886,40 +893,9 @@ export default function ProfitManagement() {
             </CardTitle>
           </CardHeader>
           <CardContent className="pt-5">
-            <div className="w-full h-[290px]">
-              <ResponsiveContainer width="100%" height={290}>
-                <BarChart data={monthlyEvolution} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" vertical={false} />
-                  <XAxis
-                    dataKey="name"
-                    tick={{ fontSize: 12, fill: 'hsl(var(--muted-foreground))' }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <YAxis
-                    tick={{ fontSize: 11, fill: 'hsl(var(--muted-foreground))' }}
-                    tickFormatter={(v) => `R$ ${v >= 1000 ? `${(v / 1000).toFixed(0)}k` : v}`}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <Tooltip
-                    formatter={(value: number, name: string) => [formatBRL(value), name]}
-                    contentStyle={{
-                      backgroundColor: 'hsl(var(--card))',
-                      border: '1px solid hsl(var(--border))',
-                      borderRadius: '10px',
-                      color: 'hsl(var(--card-foreground))',
-                      fontSize: '12px',
-                    }}
-                    cursor={{ fill: 'hsl(var(--muted))', opacity: 0.35 }}
-                  />
-                  <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '8px' }} />
-                  <Bar dataKey="Faturamento" fill="#38bdf8" radius={[4, 4, 0, 0]} maxBarSize={28} />
-                  <Bar dataKey="Custo" fill="#94a3b8" radius={[4, 4, 0, 0]} maxBarSize={28} />
-                  <Bar dataKey="Lucro" fill="#10b981" radius={[4, 4, 0, 0]} maxBarSize={28} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+            <Suspense fallback={<div className="w-full h-[290px] rounded-xl bg-muted/20 animate-pulse flex items-center justify-center text-xs text-muted-foreground">Carregando gráfico...</div>}>
+              <ProfitChartPanel data={monthlyEvolution} />
+            </Suspense>
           </CardContent>
         </Card>
 
@@ -1076,7 +1052,7 @@ export default function ProfitManagement() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/60">
-                  {filteredRows.map((row) => (
+                  {visibleRows.map((row) => (
                     <tr key={row.sale.id} className="hover:bg-muted/25 transition-colors">
                       <td className="px-4 py-2.5 whitespace-nowrap tabular-nums text-muted-foreground">
                         {safeFormatDate(row.saleDate, 'dd/MM/yyyy')}
@@ -1138,7 +1114,7 @@ export default function ProfitManagement() {
 
             {/* Mobile Card Rows */}
             <div className="md:hidden divide-y divide-border/60">
-              {filteredRows.map((row) => (
+              {visibleRows.map((row) => (
                 <div key={row.sale.id} className="p-4 space-y-2.5 text-xs">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -1183,6 +1159,17 @@ export default function ProfitManagement() {
                 </div>
               ))}
             </div>
+            {filteredRows.length > visibleRows.length && (
+              <div className="p-4 border-t border-border/60 flex items-center justify-center">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((prev) => prev + 50)}
+                  className="px-4 py-2 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold text-foreground transition cursor-pointer"
+                >
+                  Carregar mais ({filteredRows.length - visibleRows.length} restantes)
+                </button>
+              </div>
+            )}
           </>
         )}
       </Card>
