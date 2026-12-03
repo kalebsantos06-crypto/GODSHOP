@@ -249,23 +249,46 @@ function AppContent() {
 
     const performSync = async (shouldPushIfIdle = false) => {
       if (isSyncing || !isSubscribed) return;
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
       isSyncing = true;
       try {
-        const { db } = await import('./services/db');
-        // 1. Pull latest cloud data so all devices get all saved items immediately
-        const pullRes = await db.pullFromCloud();
-        if (pullRes.success && pullRes.hasChanged && isSubscribed) {
-          queryClient.invalidateQueries({ queryKey: ['sales'] });
-          queryClient.invalidateQueries({ queryKey: ['iphones'] });
-          queryClient.invalidateQueries({ queryKey: ['consoles'] });
-          queryClient.invalidateQueries({ queryKey: ['clients'] });
+        const [{ db }, { replaySyncQueue, getPendingQueueLength }] = await Promise.all([
+          import('./services/db'),
+          import('./services/syncQueue'),
+        ]);
+
+        if (getPendingQueueLength() > 0) {
+          await replaySyncQueue(true).catch(() => {});
         }
 
-        // 2. Push local state only when explicitly requested (periodic/background)
-        if (shouldPushIfIdle) {
-          await db.pushToCloud();
+        // 1. Pull latest cloud data so all devices get all saved items immediately
+        const pullRes = await db.pullFromCloud(true);
+        if (pullRes.success && pullRes.hasChanged && isSubscribed) {
+          [
+            'sales',
+            'public_sales',
+            'clients',
+            'pendingRemote',
+            'iphones',
+            'consoles',
+            'suppliers',
+            'prices',
+            'products',
+            'product_units',
+            'purchases',
+            'collection_snapshots',
+            'collection_history',
+            'notes',
+            'warranty_history',
+          ].forEach((key) => {
+            queryClient.invalidateQueries({ queryKey: [key] });
+          });
+        }
+
+        // 2. Push local state when requested or when there are pending mutations
+        if (shouldPushIfIdle || getPendingQueueLength() > 0) {
+          await db.pushToCloud(true);
         }
       } catch (err: any) {
         // Handled
@@ -288,19 +311,20 @@ function AppContent() {
         unbindQueueReplay = initSyncQueueAutoReplay();
         unregisterBgSync = backgroundService.registerSyncTask(() => performSync(false));
 
-        // Optimized background sync interval: 300 seconds (5 minutes)
+        // Background sync heartbeat every 60 seconds when foregrounded
         interval = setInterval(() => {
-          void performSync(true);
-        }, 300000);
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          void performSync(false);
+        }, 60000);
 
-        // Throttled focus sync (minimum 60s delay between focus syncs; ignore tab-hide events)
+        // Responsive focus/resume sync (4s cooldown; ignore tab-hide events)
         let lastFocusSync = Date.now();
         handleFocusOrActivity = () => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
           const now = Date.now();
-          if (now - lastFocusSync > 60000) {
+          if (now - lastFocusSync > 4000) {
             lastFocusSync = now;
-            void performSync(false);
+            void performSync(true);
           }
         };
 

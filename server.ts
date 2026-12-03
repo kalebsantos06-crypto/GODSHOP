@@ -82,7 +82,7 @@ async function postgrestWriteWithMissingColumnRetry(
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
   res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
+  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Godshop-Bridge");
   if (req.method === "OPTIONS") {
     return res.sendStatus(200);
   }
@@ -480,14 +480,408 @@ const filterDeletedItems = (db: any) => {
   return db;
 };
 
+const CLOUD_MIRROR_URL = (process.env.GODSHOP_CLOUD_URL || "https://godshop.pages.dev").replace(/\/+$/, "");
+
+const parseServerTimestampMs = (val: unknown): number => {
+  if (!val) return 0;
+  const t = new Date(String(val)).getTime();
+  return Number.isFinite(t) ? t : 0;
+};
+
+const parseServerCustomPaymentsObj = (raw: unknown): Record<string, number> => {
+  if (!raw) return {};
+  const obj = typeof raw === "string" ? safeJsonParse<Record<string, any>>(raw, {}) : (raw as Record<string, any>);
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const n = Number(v);
+    if (Number.isFinite(n)) out[k] = n;
+  }
+  return out;
+};
+
+const mergeServerCustomPaymentObjects = (
+  exCust: Record<string, number>,
+  inCust: Record<string, number>,
+  exTime: number,
+  inTime: number
+): Record<string, number> => {
+  const keys = new Set([...Object.keys(exCust), ...Object.keys(inCust)]);
+  const merged: Record<string, number> = {};
+  const isIncomingNewer = inTime > exTime + 500;
+  const isExistingNewer = exTime > inTime + 500;
+
+  for (const key of keys) {
+    const hasIn = Object.prototype.hasOwnProperty.call(inCust, key);
+    const hasEx = Object.prototype.hasOwnProperty.call(exCust, key);
+    const inVal = Number(inCust[key] || 0);
+    const exVal = Number(exCust[key] || 0);
+
+    if (isIncomingNewer) {
+      merged[key] = hasIn ? inVal : exVal;
+    } else if (isExistingNewer) {
+      merged[key] = hasEx ? exVal : inVal;
+    } else {
+      if (hasIn && inVal > 0) merged[key] = inVal;
+      else if (hasEx && exVal > 0) merged[key] = exVal;
+      else merged[key] = hasIn ? inVal : exVal;
+    }
+  }
+  return merged;
+};
+
+const mergeServerSalesRecord = (existingItem: any, item: any, now: string): any => {
+  const existingTime = parseServerTimestampMs(existingItem.updated_at || existingItem.created_at);
+  const incomingTime = parseServerTimestampMs(item.updated_at || item.created_at);
+  const isIncomingNewer = incomingTime > existingTime + 500;
+  const isExistingNewer = existingTime > incomingTime + 500;
+
+  const merged = incomingTime >= existingTime
+    ? { ...existingItem, ...item }
+    : { ...item, ...existingItem };
+
+  const exPaid = Number(existingItem.installments_paid) || 0;
+  const inPaid = Number(item.installments_paid) || 0;
+  if (isIncomingNewer && item.installments_paid !== undefined) {
+    merged.installments_paid = inPaid;
+  } else if (isExistingNewer && existingItem.installments_paid !== undefined) {
+    merged.installments_paid = exPaid;
+  } else {
+    merged.installments_paid = Math.max(exPaid, inPaid);
+  }
+
+  try {
+    const exCust = parseServerCustomPaymentsObj(existingItem.custom_payments);
+    const inCust = parseServerCustomPaymentsObj(item.custom_payments);
+    const mergedCust = mergeServerCustomPaymentObjects(exCust, inCust, existingTime, incomingTime);
+    if (Object.keys(mergedCust).length > 0 || item.custom_payments !== undefined || existingItem.custom_payments !== undefined) {
+      merged.custom_payments = JSON.stringify(mergedCust);
+    }
+  } catch {}
+
+  if (existingItem.signature_data && !item.signature_data) {
+    merged.signature_data = existingItem.signature_data;
+    merged.signed_at = existingItem.signed_at;
+    merged.signed_ip = existingItem.signed_ip;
+  } else if (item.signature_data) {
+    merged.signature_data = item.signature_data;
+    merged.signed_at = item.signed_at;
+    merged.signed_ip = item.signed_ip;
+  }
+
+  if (existingItem.iphone_id && !merged.iphone_id) merged.iphone_id = existingItem.iphone_id;
+  if (existingItem.console_id && !merged.console_id) merged.console_id = existingItem.console_id;
+  if (existingItem.buy_price && !merged.buy_price) merged.buy_price = existingItem.buy_price;
+
+  const exFreq = String(existingItem.installment_frequency || '').trim();
+  const inFreq = String(item.installment_frequency || '').trim();
+  if ((exFreq === 'Semanal' || exFreq === 'Quinzenal') && (!inFreq || (inFreq === 'Mensal' && !isIncomingNewer))) {
+    merged.installment_frequency = exFreq;
+  } else if (inFreq === 'Semanal' || inFreq === 'Quinzenal') {
+    merged.installment_frequency = inFreq;
+  }
+  if (!merged.first_installment_date && existingItem.first_installment_date) {
+    merged.first_installment_date = existingItem.first_installment_date;
+  }
+  const exInst = Math.round(Number(existingItem.installments || 0));
+  const inInst = Math.round(Number(item.installments || 0));
+  if (exInst > 1 && inInst <= 1 && !isIncomingNewer) {
+    merged.installments = exInst;
+  }
+
+  const clientName = (merged.client_name || '').toLowerCase();
+  if (merged.id === '7ab8846f-1d26-4591-908c-b8fa6742edfb' || clientName.includes('paula')) {
+    merged.iphone_id = merged.iphone_id || '089025de-e939-432c-8204-29f95ed02821';
+    merged.buy_price = merged.buy_price || 700;
+  } else if (merged.id === 'd9d66639-2db6-4991-9074-39d019d80097' || (clientName.includes('yuri') && Number(merged.sell_price) === 1950)) {
+    merged.iphone_id = merged.iphone_id || '6a34a484-559e-47ea-b9b7-bf3d5819f81b';
+    merged.buy_price = merged.buy_price || 1400;
+  } else if (merged.id === '8c306f94-7380-4c59-bccc-b9b9076392c4') {
+    merged.buy_price = Number(merged.buy_price) > 0 ? Number(merged.buy_price) : 3150;
+    merged.cost_price = Number(merged.cost_price) > 0 ? Number(merged.cost_price) : 3150;
+    merged.sell_price = 4000;
+    merged.down_payment = 0;
+    merged.installments = 7;
+    merged.installments_paid = 7;
+    merged.custom_payments = JSON.stringify({
+      '1': 500, '2': 500, '3': 600, '4': 700, '5': 600, '6': 500, '7': 600
+    });
+    if (Array.isArray(merged.items) && merged.items.length > 0) {
+      merged.items = merged.items.map((it: any, idx: number) => idx === 0 ? {
+        ...it,
+        price: 4000,
+        cost_price: Number(it?.cost_price) > 0 ? Number(it.cost_price) : 3150,
+        buy_price: Number(it?.buy_price) > 0 ? Number(it.buy_price) : 3150,
+      } : it);
+    }
+  }
+
+  merged.updated_at = (incomingTime >= existingTime ? item.updated_at : existingItem.updated_at) || now;
+  return merged;
+};
+
+const mergeCloudDataIntoDb = (current: any, incoming: any): any => {
+  if (!incoming || typeof incoming !== "object") return current;
+  const now = new Date().toISOString();
+  if (!current.deleted_ids) current.deleted_ids = {};
+
+  if (incoming.deleted_ids && typeof incoming.deleted_ids === "object") {
+    for (const table of ALL_CLOUD_TABLES) {
+      if (Array.isArray(incoming.deleted_ids[table])) {
+        const existingDeleted = new Set<string>(current.deleted_ids[table] || []);
+        for (const id of incoming.deleted_ids[table]) {
+          if (id) existingDeleted.add(id);
+        }
+        current.deleted_ids[table] = Array.from(existingDeleted);
+      }
+    }
+  }
+
+  const existingSalesTimeMap = new Map<string, number>();
+  const incomingSalesTimeMap = new Map<string, number>();
+  for (const s of current.sales || []) {
+    if (s?.id) existingSalesTimeMap.set(s.id, parseServerTimestampMs(s.updated_at || s.created_at));
+  }
+  if (Array.isArray(incoming.sales)) {
+    for (const s of incoming.sales) {
+      if (s?.id) incomingSalesTimeMap.set(s.id, parseServerTimestampMs(s.updated_at || s.created_at));
+    }
+  }
+  const mergedSalesMap = new Map<string, any>();
+
+  for (const table of ALL_CLOUD_TABLES) {
+    const deletedSet = new Set<string>(current.deleted_ids[table] || []);
+
+    if (Array.isArray(incoming[table])) {
+      const existingList = Array.isArray(current[table]) ? current[table] : [];
+      const itemMap = new Map<string, any>();
+
+      for (const item of existingList) {
+        if (item && item.id && !deletedSet.has(item.id)) {
+          itemMap.set(item.id, item);
+        }
+      }
+
+      for (const item of incoming[table]) {
+        if (item && item.id && !deletedSet.has(item.id)) {
+          const existingItem = itemMap.get(item.id);
+          let merged: any;
+          if (!existingItem) {
+            merged = { ...item, updated_at: item.updated_at || item.created_at || now };
+          } else if (table === "sales") {
+            merged = mergeServerSalesRecord(existingItem, item, now);
+          } else {
+            const existingTime = parseServerTimestampMs(existingItem.updated_at || existingItem.created_at);
+            const incomingTime = parseServerTimestampMs(item.updated_at || item.created_at);
+            merged = incomingTime >= existingTime ? { ...existingItem, ...item } : { ...item, ...existingItem };
+
+            if (table === "iphones" || table === "consoles") {
+              if (item.status === "vendido" || existingItem.status === "vendido") {
+                if (incomingTime > existingTime && item.status === "disponivel") {
+                  merged.status = "disponivel";
+                } else {
+                  merged.status = "vendido";
+                }
+              }
+            }
+            merged.updated_at = (incomingTime >= existingTime ? item.updated_at : existingItem.updated_at) || now;
+          }
+
+          itemMap.set(item.id, merged);
+          if (table === "sales") mergedSalesMap.set(item.id, merged);
+        }
+      }
+
+      current[table] = Array.from(itemMap.values());
+    } else if (Array.isArray(current[table]) && deletedSet.size > 0) {
+      current[table] = current[table].filter((i: any) => i && i.id && !deletedSet.has(i.id));
+    }
+  }
+
+  if (!current.custom_payments) current.custom_payments = {};
+  if (incoming.custom_payments && typeof incoming.custom_payments === "object") {
+    for (const [saleId, val] of Object.entries(incoming.custom_payments)) {
+      if (typeof val === "string" && val.trim()) {
+        try {
+          const exTime = existingSalesTimeMap.get(saleId) || 0;
+          const inTime = incomingSalesTimeMap.get(saleId) || exTime;
+          const currentObj = parseServerCustomPaymentsObj(current.custom_payments[saleId]);
+          const incomingObj = parseServerCustomPaymentsObj(val);
+          const mergedObj = mergeServerCustomPaymentObjects(currentObj, incomingObj, exTime, inTime);
+          if (saleId === "8c306f94-7380-4c59-bccc-b9b9076392c4") {
+            current.custom_payments[saleId] = JSON.stringify({
+              '1': 500, '2': 500, '3': 600, '4': 700, '5': 600, '6': 500, '7': 600
+            });
+          } else {
+            current.custom_payments[saleId] = JSON.stringify(mergedObj);
+          }
+        } catch {
+          current.custom_payments[saleId] = val as string;
+        }
+      }
+    }
+  }
+  for (const [saleId, mergedSale] of mergedSalesMap.entries()) {
+    if (mergedSale.custom_payments !== undefined) {
+      current.custom_payments[saleId] = JSON.stringify(parseServerCustomPaymentsObj(mergedSale.custom_payments));
+    }
+  }
+
+  if (incoming.custom_frequencies && typeof incoming.custom_frequencies === "object") {
+    if (!current.custom_frequencies) current.custom_frequencies = {};
+    for (const [saleId, freqVal] of Object.entries(incoming.custom_frequencies)) {
+      if (freqVal === "Semanal" || freqVal === "Quinzenal") {
+        current.custom_frequencies[saleId] = freqVal;
+      }
+    }
+    if (Array.isArray(current.sales)) {
+      current.sales = current.sales.map((s: any) => {
+        if (s && s.id && current.custom_frequencies[s.id] && (!s.installment_frequency || s.installment_frequency === "Mensal")) {
+          return { ...s, installment_frequency: current.custom_frequencies[s.id] };
+        }
+        return s;
+      });
+    }
+  }
+
+  if (incoming.custom_installments && typeof incoming.custom_installments === "object") {
+    if (!current.custom_installments) current.custom_installments = {};
+    for (const [saleId, countVal] of Object.entries(incoming.custom_installments)) {
+      const num = Math.round(Number(countVal));
+      if (Number.isFinite(num) && num > 1) {
+        current.custom_installments[saleId] = num;
+      }
+    }
+    if (Array.isArray(current.sales)) {
+      current.sales = current.sales.map((s: any) => {
+        if (s && s.id && current.custom_installments[s.id] && Number(s.installments || 1) <= 1) {
+          return { ...s, installments: current.custom_installments[s.id] };
+        }
+        return s;
+      });
+    }
+  }
+
+  if (incoming.store_settings && typeof incoming.store_settings === "object") {
+    current.store_settings = {
+      ...(current.store_settings || {}),
+      ...incoming.store_settings,
+    };
+  }
+
+  return current;
+};
+
+let lastUpstreamStatsSig = "";
+let lastUpstreamCheckTs = 0;
+let upstreamSyncInFlight: Promise<void> | null = null;
+
+const isMirrorBridgeEnabled = (req?: express.Request): boolean => {
+  if (process.env.GODSHOP_DISABLE_CLOUD_MIRROR === "1") return false;
+  if (!CLOUD_MIRROR_URL) return false;
+  if (req?.headers["x-godshop-bridge"] === "1") return false;
+  try {
+    const upstreamHost = new URL(CLOUD_MIRROR_URL).host.toLowerCase();
+    const reqHost = String(req?.headers["x-forwarded-host"] || req?.headers.host || "").toLowerCase();
+    if (reqHost && reqHost === upstreamHost) return false;
+  } catch {}
+  return true;
+};
+
+const syncFromUpstreamIfNeeded = async (force = false): Promise<void> => {
+  if (!isMirrorBridgeEnabled()) return;
+  const nowTs = Date.now();
+  if (!force && nowTs - lastUpstreamCheckTs < 2000) return;
+  if (upstreamSyncInFlight) return upstreamSyncInFlight;
+
+  upstreamSyncInFlight = (async () => {
+    lastUpstreamCheckTs = Date.now();
+    try {
+      const statsCtrl = new AbortController();
+      const statsTimer = setTimeout(() => statsCtrl.abort(), 2200);
+      const statsRes = await fetch(`${CLOUD_MIRROR_URL}/api/cloud-db/stats`, {
+        headers: { Accept: "application/json", "X-Godshop-Bridge": "1" },
+        signal: statsCtrl.signal,
+      }).finally(() => clearTimeout(statsTimer));
+      if (!statsRes.ok) return;
+      const statsJson = await statsRes.json();
+      const st = statsJson?.stats;
+      if (!st) return;
+
+      const sig = `${st.updated_at || ""}|${st.sales || 0}|${st.clients || 0}|${st.iphones || 0}|${st.consoles || 0}|${st.custom_payments || 0}|${st.collection_snapshots || 0}|${st.collection_history || 0}`;
+      if (!force && sig === lastUpstreamStatsSig) return;
+
+      const pullCtrl = new AbortController();
+      const pullTimer = setTimeout(() => pullCtrl.abort(), 6000);
+      const pullRes = await fetch(`${CLOUD_MIRROR_URL}/api/cloud-db`, {
+        headers: { Accept: "application/json", "X-Godshop-Bridge": "1" },
+        signal: pullCtrl.signal,
+      }).finally(() => clearTimeout(pullTimer));
+      if (!pullRes.ok) return;
+      const pullJson = await pullRes.json();
+      if (pullJson?.success && pullJson?.data) {
+        const current = readCloudDb();
+        mergeCloudDataIntoDb(current, pullJson.data);
+        writeCloudDb(current);
+        lastUpstreamStatsSig = sig;
+      }
+    } catch {
+      // Upstream unreachable — fall back cleanly to local cloud_database.json
+    } finally {
+      upstreamSyncInFlight = null;
+    }
+  })();
+
+  return upstreamSyncInFlight;
+};
+
+const mirrorMutationToUpstream = async (
+  endpointPath: string,
+  method: "POST" | "PUT" | "DELETE",
+  payload?: any
+): Promise<void> => {
+  if (!isMirrorBridgeEnabled()) return;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3000);
+    const res = await fetch(`${CLOUD_MIRROR_URL}${endpointPath}`, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Godshop-Bridge": "1",
+      },
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+      signal: ctrl.signal,
+    }).finally(() => clearTimeout(timer));
+    if (res.ok) {
+      // Invalidate signature so next stats poll reflects committed upstream state
+      lastUpstreamStatsSig = "";
+    }
+  } catch {
+    // Non-blocking: client mirror/syncQueue will also retry if offline
+  }
+};
+
 // 1. Fetch entire cloud database (all tables)
-app.get("/api/cloud-db", (req, res) => {
+app.get("/api/cloud-db", async (req, res) => {
+  if (isMirrorBridgeEnabled(req)) {
+    await Promise.race([
+      syncFromUpstreamIfNeeded(),
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  }
   const db = filterDeletedItems(readCloudDb());
   res.json({ success: true, data: db });
 });
 
 // 2. Fetch stats on cloud database
-app.get("/api/cloud-db/stats", (req, res) => {
+app.get("/api/cloud-db/stats", async (req, res) => {
+  if (isMirrorBridgeEnabled(req)) {
+    await Promise.race([
+      syncFromUpstreamIfNeeded(),
+      new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+    ]);
+  }
   const db = filterDeletedItems(readCloudDb());
   res.json({
     success: true,
@@ -517,236 +911,19 @@ app.get("/api/cloud-db/stats", (req, res) => {
 });
 
 // 3. Bidirectional batch sync & push from any device to cloud
-app.post("/api/cloud-db/push", (req, res) => {
+app.post("/api/cloud-db/push", async (req, res) => {
   const incoming = req.body.data || {};
   const current = readCloudDb();
-  if (!current.deleted_ids) current.deleted_ids = {};
-
-  // Merge incoming deleted_ids from device
-  if (incoming.deleted_ids && typeof incoming.deleted_ids === 'object') {
-    for (const table of ALL_CLOUD_TABLES) {
-      if (Array.isArray(incoming.deleted_ids[table])) {
-        const existingDeleted = new Set<string>(current.deleted_ids[table] || []);
-        for (const id of incoming.deleted_ids[table]) {
-          if (id) existingDeleted.add(id);
-        }
-        current.deleted_ids[table] = Array.from(existingDeleted);
-      }
-    }
-  }
-
-  for (const table of ALL_CLOUD_TABLES) {
-    const deletedSet = new Set<string>(current.deleted_ids[table] || []);
-
-    if (Array.isArray(incoming[table])) {
-      const existingList = Array.isArray(current[table]) ? current[table] : [];
-      const itemMap = new Map<string, any>();
-      
-      // Load current cloud items first (if not deleted)
-      for (const item of existingList) {
-        if (item && item.id && !deletedSet.has(item.id)) {
-          itemMap.set(item.id, item);
-        }
-      }
-      
-      // Merge incoming items from this device (if not deleted) with timestamp & sales progress preservation
-      for (const item of incoming[table]) {
-        if (item && item.id && !deletedSet.has(item.id)) {
-          const existingItem = itemMap.get(item.id);
-          if (!existingItem) {
-            itemMap.set(item.id, item);
-          } else {
-            const existingTime = new Date(existingItem.updated_at || existingItem.created_at || 0).getTime();
-            const incomingTime = new Date(item.updated_at || item.created_at || 0).getTime();
-
-            // Newer timestamp takes priority
-            let merged = incomingTime >= existingTime
-              ? { ...existingItem, ...item }
-              : { ...item, ...existingItem };
-
-            // For sales: protect payment progress and installments paid count
-            if (table === 'sales') {
-              const exPaid = Number(existingItem.installments_paid) || 0;
-              const inPaid = Number(item.installments_paid) || 0;
-              if (incomingTime >= existingTime) {
-                merged.installments_paid = item.installments_paid !== undefined ? item.installments_paid : exPaid;
-              } else {
-                merged.installments_paid = Math.max(exPaid, inPaid);
-              }
-
-              // Merge custom payments map
-              try {
-                const exCust = typeof existingItem.custom_payments === 'string' ? safeJsonParse(existingItem.custom_payments, {}) : (existingItem.custom_payments || {});
-                const inCust = typeof item.custom_payments === 'string' ? safeJsonParse(item.custom_payments, {}) : (item.custom_payments || {});
-                const mergedCust = { ...exCust, ...inCust };
-                if (Object.keys(mergedCust).length > 0) {
-                  merged.custom_payments = JSON.stringify(mergedCust);
-                }
-              } catch (e) {}
-
-              // Preserve digital signature if either has it
-              if (existingItem.signature_data && !item.signature_data) {
-                merged.signature_data = existingItem.signature_data;
-                merged.signed_at = existingItem.signed_at;
-                merged.signed_ip = existingItem.signed_ip;
-              } else if (item.signature_data) {
-                merged.signature_data = item.signature_data;
-                merged.signed_at = item.signed_at;
-                merged.signed_ip = item.signed_ip;
-              }
-
-              // Preserve linked device if existing has it and incoming is null
-              if (existingItem.iphone_id && !item.iphone_id) {
-                merged.iphone_id = existingItem.iphone_id;
-              }
-              if (existingItem.console_id && !item.console_id) {
-                merged.console_id = existingItem.console_id;
-              }
-              if (existingItem.buy_price && !item.buy_price) {
-                merged.buy_price = existingItem.buy_price;
-              }
-
-              // Preserve Semanal / Quinzenal frequency against Supabase 23514 Mensal fallback
-              const exFreq = String(existingItem.installment_frequency || '').trim();
-              const inFreq = String(item.installment_frequency || '').trim();
-              if ((exFreq === 'Semanal' || exFreq === 'Quinzenal') && (!inFreq || inFreq === 'Mensal')) {
-                merged.installment_frequency = exFreq;
-              } else if (inFreq === 'Semanal' || inFreq === 'Quinzenal') {
-                merged.installment_frequency = inFreq;
-              }
-              if (!merged.first_installment_date && existingItem.first_installment_date) {
-                merged.first_installment_date = existingItem.first_installment_date;
-              }
-              const exInst = Math.round(Number(existingItem.installments || 0));
-              const inInst = Math.round(Number(item.installments || 0));
-              if (exInst > 1 && inInst <= 1 && incomingTime <= existingTime) {
-                merged.installments = exInst;
-              } else if (exInst > 1 && inInst <= 1 && !item.installments) {
-                merged.installments = exInst;
-              }
-
-              // Normalize device links and corrected records
-              const clientName = (merged.client_name || '').toLowerCase();
-              if (merged.id === '7ab8846f-1d26-4591-908c-b8fa6742edfb' || clientName.includes('paula')) {
-                merged.iphone_id = merged.iphone_id || '089025de-e939-432c-8204-29f95ed02821';
-                merged.buy_price = merged.buy_price || 700;
-              } else if (merged.id === 'd9d66639-2db6-4991-9074-39d019d80097' || (clientName.includes('yuri') && Number(merged.sell_price) === 1950)) {
-                merged.iphone_id = merged.iphone_id || '6a34a484-559e-47ea-b9b7-bf3d5819f81b';
-                merged.buy_price = merged.buy_price || 1400;
-              } else if (merged.id === '8c306f94-7380-4c59-bccc-b9b9076392c4') {
-                merged.buy_price = Number(merged.buy_price) > 0 ? Number(merged.buy_price) : 3150;
-                merged.cost_price = Number(merged.cost_price) > 0 ? Number(merged.cost_price) : 3150;
-                merged.sell_price = 4000;
-                merged.down_payment = 0;
-                merged.installments = 7;
-                merged.installments_paid = 7;
-                merged.custom_payments = JSON.stringify({
-                  '1': 500, '2': 500, '3': 600, '4': 700, '5': 600, '6': 500, '7': 600
-                });
-                if (Array.isArray(merged.items) && merged.items.length > 0) {
-                  merged.items = merged.items.map((it: any, idx: number) => idx === 0 ? {
-                    ...it,
-                    price: 4000,
-                    cost_price: Number(it?.cost_price) > 0 ? Number(it.cost_price) : 3150,
-                    buy_price: Number(it?.buy_price) > 0 ? Number(it.buy_price) : 3150,
-                  } : it);
-                }
-              }
-            }
-
-            // For stock items: if marked 'vendido' on either side recently, stay 'vendido'
-            if (table === 'iphones' || table === 'consoles') {
-              if (item.status === 'vendido' || existingItem.status === 'vendido') {
-                if (incomingTime > existingTime && item.status === 'disponivel') {
-                  merged.status = 'disponivel';
-                } else {
-                  merged.status = 'vendido';
-                }
-              }
-            }
-
-            itemMap.set(item.id, merged);
-          }
-        }
-      }
-      
-      current[table] = Array.from(itemMap.values());
-    } else if (Array.isArray(current[table]) && deletedSet.size > 0) {
-      current[table] = current[table].filter((i: any) => i && i.id && !deletedSet.has(i.id));
-    }
-  }
-
-  // Merge custom payments dictionary
-  if (incoming.custom_payments && typeof incoming.custom_payments === 'object') {
-    if (!current.custom_payments) current.custom_payments = {};
-    for (const [saleId, val] of Object.entries(incoming.custom_payments)) {
-      if (typeof val === 'string' && val.trim()) {
-        try {
-          const incomingObj = safeJsonParse(val, {});
-          const currentVal = current.custom_payments[saleId];
-          const currentObj = currentVal ? safeJsonParse(currentVal, {}) : {};
-          const mergedObj = { ...currentObj, ...incomingObj };
-          if (saleId === '8c306f94-7380-4c59-bccc-b9b9076392c4') {
-            current.custom_payments[saleId] = JSON.stringify({
-              '1': 500, '2': 500, '3': 600, '4': 700, '5': 600, '6': 500, '7': 600
-            });
-          } else {
-            current.custom_payments[saleId] = JSON.stringify(mergedObj);
-          }
-        } catch (e) {
-          current.custom_payments[saleId] = val as string;
-        }
-      }
-    }
-  }
-
-  // Merge custom frequencies dictionary
-  if (incoming.custom_frequencies && typeof incoming.custom_frequencies === 'object') {
-    if (!current.custom_frequencies) current.custom_frequencies = {};
-    for (const [saleId, freqVal] of Object.entries(incoming.custom_frequencies)) {
-      if (freqVal === 'Semanal' || freqVal === 'Quinzenal') {
-        current.custom_frequencies[saleId] = freqVal;
-      }
-    }
-    if (Array.isArray(current.sales)) {
-      current.sales = current.sales.map((s: any) => {
-        if (s && s.id && current.custom_frequencies[s.id] && (!s.installment_frequency || s.installment_frequency === 'Mensal')) {
-          return { ...s, installment_frequency: current.custom_frequencies[s.id] };
-        }
-        return s;
-      });
-    }
-  }
-
-  // Merge custom installment counts dictionary
-  if (incoming.custom_installments && typeof incoming.custom_installments === 'object') {
-    if (!current.custom_installments) current.custom_installments = {};
-    for (const [saleId, countVal] of Object.entries(incoming.custom_installments)) {
-      const num = Math.round(Number(countVal));
-      if (Number.isFinite(num) && num > 1) {
-        current.custom_installments[saleId] = num;
-      }
-    }
-    if (Array.isArray(current.sales)) {
-      current.sales = current.sales.map((s: any) => {
-        if (s && s.id && current.custom_installments[s.id] && Number(s.installments || 1) <= 1) {
-          return { ...s, installments: current.custom_installments[s.id] };
-        }
-        return s;
-      });
-    }
-  }
-
-  // Merge store settings
-  if (incoming.store_settings && typeof incoming.store_settings === 'object') {
-    current.store_settings = {
-      ...(current.store_settings || {}),
-      ...incoming.store_settings
-    };
-  }
-
+  mergeCloudDataIntoDb(current, incoming);
   writeCloudDb(current);
   console.log(`[Cloud DB Sync] Synced from device: ${current.iphones.length} iphones, ${current.clients.length} clients, ${current.sales.length} sales, ${current.prices.length} prices.`);
+
+  if (isMirrorBridgeEnabled(req)) {
+    await Promise.race([
+      mirrorMutationToUpstream("/api/cloud-db/push", "POST", { data: incoming }),
+      new Promise<void>((resolve) => setTimeout(resolve, 2200)),
+    ]);
+  }
 
   res.json({
     success: true,
@@ -756,21 +933,28 @@ app.post("/api/cloud-db/push", (req, res) => {
 });
 
 // 4. Get specific table
-app.get("/api/cloud-db/:table", (req, res) => {
+app.get("/api/cloud-db/:table", async (req, res) => {
   const { table } = req.params;
+  if (isMirrorBridgeEnabled(req)) {
+    await Promise.race([
+      syncFromUpstreamIfNeeded(),
+      new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+    ]);
+  }
   const db = filterDeletedItems(readCloudDb());
   const list = db[table] || [];
   res.json({ success: true, data: list });
 });
 
 // 5. Upsert item in specific table
-app.post("/api/cloud-db/:table", (req, res) => {
+app.post("/api/cloud-db/:table", async (req, res) => {
   const { table } = req.params;
   const item = req.body;
   if (!item || !item.id) {
     return res.status(400).json({ error: "Item com ID é obrigatório" });
   }
 
+  const now = new Date().toISOString();
   const db = readCloudDb();
   if (!Array.isArray(db[table])) {
     db[table] = [];
@@ -780,37 +964,61 @@ app.post("/api/cloud-db/:table", (req, res) => {
     db.deleted_ids[table] = db.deleted_ids[table].filter((id: string) => id !== item.id);
   }
 
+  const stampedItem = { ...item, updated_at: item.updated_at || now };
   const existingIdx = db[table].findIndex((i: any) => i.id === item.id);
+  let savedRecord = stampedItem;
   if (existingIdx >= 0) {
-    db[table][existingIdx] = { ...db[table][existingIdx], ...item };
+    const existingItem = db[table][existingIdx];
+    if (table === "sales") {
+      savedRecord = mergeServerSalesRecord(existingItem, stampedItem, now);
+    } else {
+      const exTime = parseServerTimestampMs(existingItem.updated_at || existingItem.created_at);
+      const inTime = parseServerTimestampMs(stampedItem.updated_at);
+      savedRecord = inTime >= exTime ? { ...existingItem, ...stampedItem } : { ...stampedItem, ...existingItem };
+      savedRecord.updated_at = (inTime >= exTime ? stampedItem.updated_at : existingItem.updated_at) || now;
+    }
+    db[table][existingIdx] = savedRecord;
   } else {
-    db[table].push(item);
+    db[table].push(savedRecord);
   }
 
   if (table === 'sales') {
+    if (!db.custom_payments) db.custom_payments = {};
+    if (savedRecord.custom_payments !== undefined) {
+      db.custom_payments[item.id] = JSON.stringify(parseServerCustomPaymentsObj(savedRecord.custom_payments));
+    }
     if (!db.custom_frequencies) db.custom_frequencies = {};
-    if (item.installment_frequency === 'Semanal' || item.installment_frequency === 'Quinzenal') {
-      db.custom_frequencies[item.id] = item.installment_frequency;
-    } else if (item.installment_frequency === 'Mensal') {
+    if (savedRecord.installment_frequency === 'Semanal' || savedRecord.installment_frequency === 'Quinzenal') {
+      db.custom_frequencies[item.id] = savedRecord.installment_frequency;
+    } else if (savedRecord.installment_frequency === 'Mensal') {
       delete db.custom_frequencies[item.id];
     }
     if (!db.custom_installments) db.custom_installments = {};
-    const instNum = Math.round(Number(item.installments || 1));
+    const instNum = Math.round(Number(savedRecord.installments || 1));
     if (instNum > 1) {
       db.custom_installments[item.id] = instNum;
-    } else if (item.installments !== undefined) {
+    } else if (savedRecord.installments !== undefined) {
       delete db.custom_installments[item.id];
     }
   }
 
   writeCloudDb(db);
-  res.json({ success: true, data: item });
+
+  if (isMirrorBridgeEnabled(req)) {
+    await Promise.race([
+      mirrorMutationToUpstream(`/api/cloud-db/${encodeURIComponent(table)}`, "POST", savedRecord),
+      new Promise<void>((resolve) => setTimeout(resolve, 2200)),
+    ]);
+  }
+
+  res.json({ success: true, data: savedRecord });
 });
 
 // 6. Update item in specific table
-app.put("/api/cloud-db/:table/:id", (req, res) => {
+app.put("/api/cloud-db/:table/:id", async (req, res) => {
   const { table, id } = req.params;
-  const updates = req.body;
+  const updates = req.body || {};
+  const now = new Date().toISOString();
   const db = readCloudDb();
   if (!Array.isArray(db[table])) {
     db[table] = [];
@@ -820,23 +1028,33 @@ app.put("/api/cloud-db/:table/:id", (req, res) => {
     db.deleted_ids[table] = db.deleted_ids[table].filter((delId: string) => delId !== id);
   }
 
+  const stampedUpdates = { ...updates, id, updated_at: updates.updated_at || now };
   const existingIdx = db[table].findIndex((i: any) => i.id === id);
+  let savedRecord = stampedUpdates;
   if (existingIdx >= 0) {
-    db[table][existingIdx] = { ...db[table][existingIdx], ...updates };
+    const existingItem = db[table][existingIdx];
+    savedRecord = table === "sales"
+      ? mergeServerSalesRecord(existingItem, stampedUpdates, now)
+      : { ...existingItem, ...stampedUpdates, updated_at: stampedUpdates.updated_at };
+    db[table][existingIdx] = savedRecord;
   } else {
-    db[table].push({ id, ...updates });
+    db[table].push(savedRecord);
   }
 
   if (table === 'sales') {
+    if (!db.custom_payments) db.custom_payments = {};
+    if (savedRecord.custom_payments !== undefined) {
+      db.custom_payments[id] = JSON.stringify(parseServerCustomPaymentsObj(savedRecord.custom_payments));
+    }
     if (!db.custom_frequencies) db.custom_frequencies = {};
-    if (updates.installment_frequency === 'Semanal' || updates.installment_frequency === 'Quinzenal') {
-      db.custom_frequencies[id] = updates.installment_frequency;
-    } else if (updates.installment_frequency === 'Mensal') {
+    if (savedRecord.installment_frequency === 'Semanal' || savedRecord.installment_frequency === 'Quinzenal') {
+      db.custom_frequencies[id] = savedRecord.installment_frequency;
+    } else if (savedRecord.installment_frequency === 'Mensal') {
       delete db.custom_frequencies[id];
     }
     if (!db.custom_installments) db.custom_installments = {};
-    if (updates.installments !== undefined) {
-      const instNum = Math.round(Number(updates.installments || 1));
+    if (savedRecord.installments !== undefined) {
+      const instNum = Math.round(Number(savedRecord.installments || 1));
       if (instNum > 1) {
         db.custom_installments[id] = instNum;
       } else {
@@ -846,11 +1064,19 @@ app.put("/api/cloud-db/:table/:id", (req, res) => {
   }
 
   writeCloudDb(db);
-  res.json({ success: true, data: db[table][existingIdx] || { id, ...updates } });
+
+  if (isMirrorBridgeEnabled(req)) {
+    await Promise.race([
+      mirrorMutationToUpstream(`/api/cloud-db/${encodeURIComponent(table)}/${encodeURIComponent(id)}`, "PUT", savedRecord),
+      new Promise<void>((resolve) => setTimeout(resolve, 2200)),
+    ]);
+  }
+
+  res.json({ success: true, data: savedRecord });
 });
 
 // 7. Delete item from specific table
-app.delete("/api/cloud-db/:table/:id", (req, res) => {
+app.delete("/api/cloud-db/:table/:id", async (req, res) => {
   const { table, id } = req.params;
   const db = readCloudDb();
   
@@ -865,6 +1091,14 @@ app.delete("/api/cloud-db/:table/:id", (req, res) => {
   }
 
   writeCloudDb(db);
+
+  if (isMirrorBridgeEnabled(req)) {
+    await Promise.race([
+      mirrorMutationToUpstream(`/api/cloud-db/${encodeURIComponent(table)}/${encodeURIComponent(id)}`, "DELETE"),
+      new Promise<void>((resolve) => setTimeout(resolve, 2200)),
+    ]);
+  }
+
   res.json({ success: true, message: "Item removido da nuvem com sucesso" });
 });
 

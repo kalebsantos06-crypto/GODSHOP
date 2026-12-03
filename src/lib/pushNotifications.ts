@@ -3,6 +3,7 @@ import { LocalNotifications, Channel } from '@capacitor/local-notifications';
 import { NativeSettings, AndroidSettings, IOSSettings } from 'capacitor-native-settings';
 import { getNotificationConfig, getSafeNotificationId } from '../services/notificationPreferences';
 import { PlatformBridge } from '../integrations/platform';
+import { scheduleDailyBillingNotificationsAt7AM } from '../services/notifications';
 
 const CHANNEL_ID = 'godshop_reminders_v1';
 const CLIENTS_CHANNEL_ID = 'godshop_clients_channel';
@@ -222,74 +223,5 @@ export async function showNotification(payload: NotificationPayload) {
 }
 
 export async function scheduleBackgroundNotifications(items: any[]) {
-  if (!Capacitor.isNativePlatform()) return;
-  const config = getNotificationConfig();
-  if (!config.enabled || !config.notifyBilling) return;
-
-  const isGranted = await checkNotificationPermission();
-  if (!isGranted) return;
-
-  try {
-    const pending = await LocalNotifications.getPending();
-    if (pending.notifications.length > 0) {
-      await LocalNotifications.cancel(pending);
-    }
-
-    const notificationsToSchedule: any[] = [];
-    const now = new Date();
-    const advanceDays = Math.max(1, config.advanceDays || 2);
-
-    for (const item of items) {
-      const numericId = getSafeNotificationId(item.id);
-      const dueDate = new Date(item.dueDate);
-      const expectedAmountStr = item.expectedAmount.toLocaleString('pt-BR', {
-        style: 'currency',
-        currency: 'BRL',
-      });
-
-      // Schedule for 8:00 AM on the due date
-      const scheduleDate = new Date(dueDate);
-      scheduleDate.setHours(8, 0, 0, 0);
-
-      if (scheduleDate.getTime() > now.getTime()) {
-        notificationsToSchedule.push({
-          id: numericId,
-          title: `Lembrete GODSHOP: ${item.clientName}`,
-          body: `A ${item.installmentIndex}ª parcela de ${expectedAmountStr} (Item: ${item.itemName}) vence hoje!`,
-          channelId: CHANNEL_ID,
-          sound: config.soundEnabled ? 'default' : undefined,
-          schedule: { at: scheduleDate, allowWhileIdle: true },
-          actionTypeId: '',
-          extra: { route: '/sales' },
-        });
-      }
-
-      // Schedule advance warning (configured advanceDays, default 2 days, at 9:00 AM)
-      const warningDate = new Date(dueDate);
-      warningDate.setDate(warningDate.getDate() - advanceDays);
-      warningDate.setHours(9, 0, 0, 0);
-
-      if (warningDate.getTime() > now.getTime()) {
-        notificationsToSchedule.push({
-          id: getSafeNotificationId(numericId + 1000000),
-          title: `GODSHOP: Vencimento em ${advanceDays} ${advanceDays === 1 ? 'Dia' : 'Dias'}`,
-          body: `A parcela de ${item.clientName} no valor de ${expectedAmountStr} vence em ${advanceDays} ${advanceDays === 1 ? 'dia' : 'dias'}!`,
-          channelId: CHANNEL_ID,
-          sound: config.soundEnabled ? 'default' : undefined,
-          schedule: { at: warningDate, allowWhileIdle: true },
-          actionTypeId: '',
-          extra: { route: '/sales' },
-        });
-      }
-    }
-
-    const MAX_SCHEDULE = 60;
-    if (notificationsToSchedule.length > 0) {
-      await LocalNotifications.schedule({
-        notifications: notificationsToSchedule.slice(0, MAX_SCHEDULE),
-      });
-    }
-  } catch (error) {
-    console.error('Error scheduling background notifications:', error);
-  }
+  return await scheduleDailyBillingNotificationsAt7AM(items);
 }

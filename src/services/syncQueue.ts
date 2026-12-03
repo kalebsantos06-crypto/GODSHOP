@@ -1,4 +1,3 @@
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { broadcastLocalChange } from './realtime';
 import { getCachedLocalJson, primeCachedLocalJson } from './smartCache';
 
@@ -196,6 +195,11 @@ export function mergeFinancialSaleData(existing: any, incoming: any): any {
   const merged = { ...existing, ...incoming };
 
   try {
+    const exTime = new Date(existing.updated_at || existing.created_at || 0).getTime() || 0;
+    const incTime = new Date(incoming.updated_at || incoming.created_at || 0).getTime() || 0;
+    const isIncomingNewer = incTime > exTime + 500;
+    const isExistingNewer = exTime > incTime + 500;
+
     // 1. Merge custom_payments dictionary (installment_number -> payment_data/amount)
     const exCust = typeof existing.custom_payments === 'string'
       ? JSON.parse(existing.custom_payments || '{}')
@@ -205,29 +209,40 @@ export function mergeFinancialSaleData(existing: any, incoming: any): any {
       ? JSON.parse(incoming.custom_payments || '{}')
       : (incoming.custom_payments || {});
 
-    const mergedCust = { ...exCust, ...incCust };
-
-    // Combine paid installment markers from both local and remote
+    const mergedCust: Record<string, any> = {};
     const allKeys = Array.from(new Set([...Object.keys(exCust), ...Object.keys(incCust)]));
     let paidCount = 0;
 
     for (const key of allKeys) {
-      const exVal = exCust[key];
-      const incVal = incCust[key];
-      if (exVal || incVal) {
-        mergedCust[key] = incVal || exVal;
-        paidCount++;
+      const hasEx = Object.prototype.hasOwnProperty.call(exCust, key);
+      const hasInc = Object.prototype.hasOwnProperty.call(incCust, key);
+      const exVal = Number(exCust[key] || 0);
+      const incVal = Number(incCust[key] || 0);
+
+      let chosen: number;
+      if (isIncomingNewer) {
+        chosen = hasInc ? incVal : exVal;
+      } else if (isExistingNewer) {
+        chosen = hasEx ? exVal : incVal;
+      } else {
+        chosen = incVal > 0 ? incVal : (exVal > 0 ? exVal : (hasInc ? incVal : exVal));
       }
+      mergedCust[key] = chosen;
+      if (chosen > 0) paidCount++;
     }
 
-    if (Object.keys(mergedCust).length > 0) {
+    if (Object.keys(mergedCust).length > 0 || existing.custom_payments !== undefined || incoming.custom_payments !== undefined) {
       merged.custom_payments = JSON.stringify(mergedCust);
     }
 
-    // 2. Ensure installments_paid is never decremented unless explicitly reset
+    // 2. Respect newer timestamp (including payment reverts) while guarding concurrent writes
     const exPaid = Number(existing.installments_paid) || 0;
     const incPaid = Number(incoming.installments_paid) || 0;
-    const maxPaid = Math.max(exPaid, incPaid, paidCount);
+    const maxPaid = isIncomingNewer
+      ? (incoming.installments_paid !== undefined ? incPaid : paidCount)
+      : isExistingNewer
+      ? (existing.installments_paid !== undefined ? exPaid : paidCount)
+      : Math.max(exPaid, incPaid, paidCount);
     merged.installments_paid = maxPaid;
 
     // 3. Preserve client signature and signed metadata
@@ -384,10 +399,10 @@ function isRecordDeletedLocally(table: string, recordId?: string): boolean {
   }
 }
 
-function getLocalFallbackSaleRecord(recordId?: string): any | null {
+function getLocalFallbackRecord(table: string, recordId?: string): any | null {
   if (!recordId || typeof localStorage === 'undefined') return null;
   try {
-    const rows = getCachedLocalJson<any[]>('db_fallback_sales', []);
+    const rows = getCachedLocalJson<any[]>(`db_fallback_${table}`, []);
     if (!Array.isArray(rows)) return null;
     return rows.find((r: any) => r && r.id === recordId) || null;
   } catch {
@@ -395,87 +410,65 @@ function getLocalFallbackSaleRecord(recordId?: string): any | null {
   }
 }
 
-function buildSanitizedSaleUpsertPayload(rawSale: any): any {
-  const clean = { ...(rawSale || {}) };
-  const computedFields = [
-    'installments_list',
-    'client',
-    'iphone',
-    'console',
-    'supplier',
-    'first_installment_date_formatted',
-    'client_name',
-    'item_name',
-    'promissory_config',
-    'document_version',
-    'formalization_snapshot',
-    'formalization_history',
-    'witness1_name',
-    'witness1_cpf',
-    'witness1_signature',
-    'witness2_name',
-    'witness2_cpf',
-    'witness2_signature',
-  ];
-  computedFields.forEach(col => delete clean[col]);
+const PRODUCTION_CLOUD_URL = 'https://godshop.pages.dev';
 
-  const rawFreq = typeof clean.installment_frequency === 'string' ? clean.installment_frequency.trim().toLowerCase() : '';
-  if (rawFreq.startsWith('seman')) clean.installment_frequency = 'Semanal';
-  else if (rawFreq.startsWith('quinzen')) clean.installment_frequency = 'Quinzenal';
-  else clean.installment_frequency = 'Mensal';
+function getCloudSyncApiBases(): string[] {
+  if (typeof window === 'undefined') return [PRODUCTION_CLOUD_URL];
+  const bases: string[] = [];
+  const addBase = (u: string) => {
+    const clean = String(u || '').trim().replace(/\/+$/, '');
+    if (clean && !bases.includes(clean)) bases.push(clean);
+  };
 
-  if (clean.first_installment_date === '') clean.first_installment_date = null;
-  if (!clean.sale_date || clean.sale_date === '') clean.sale_date = new Date().toISOString();
-  if (clean.sell_price !== undefined) clean.sell_price = Number(clean.sell_price) || 0;
-  if (clean.down_payment !== undefined) clean.down_payment = Number(clean.down_payment) || 0;
-  if (clean.buy_price !== undefined) clean.buy_price = Number(clean.buy_price) || 0;
-  if (clean.installments !== undefined) clean.installments = Number(clean.installments) || 1;
-  if (clean.installments_paid !== undefined) clean.installments_paid = Number(clean.installments_paid) || 0;
+  try {
+    const origin = window.location.origin || '';
+    const customServer = localStorage.getItem('custom_cloud_server_url');
+    if (
+      customServer &&
+      customServer.startsWith('http') &&
+      !(origin.startsWith('https://') && customServer.startsWith('http://'))
+    ) {
+      addBase(customServer);
+      return bases;
+    }
 
-  if (!clean.user_id && typeof localStorage !== 'undefined') {
-    try {
-      const cached = localStorage.getItem('auth_cached_user');
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (parsed?.id) clean.user_id = parsed.id;
+    const isCapacitorNative =
+      Boolean((window as any).Capacitor?.isNativePlatform?.()) ||
+      origin.startsWith('capacitor:') ||
+      origin.startsWith('file:') ||
+      ((window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+        !window.location.port);
+    const isHttpWebOrigin = !isCapacitorNative && Boolean(origin) && origin.startsWith('http');
+
+    if (isHttpWebOrigin) {
+      addBase(origin);
+      if (!origin.includes('godshop.pages.dev')) {
+        addBase(PRODUCTION_CLOUD_URL);
       }
-      if (!clean.user_id) {
-        const lastId = localStorage.getItem('last_known_user_id');
-        if (lastId) clean.user_id = lastId;
-      }
-    } catch {}
-  }
+      return bases;
+    }
 
-  return clean;
+    const customDomain = localStorage.getItem('custom_app_domain');
+    if (customDomain && customDomain.startsWith('http')) {
+      addBase(customDomain);
+    }
+  } catch {}
+
+  addBase(PRODUCTION_CLOUD_URL);
+  return bases;
 }
 
-function extractMissingCol(err: any): string | null {
-  const msg = String(err?.message || '');
-  const pgrstMatch = msg.match(/Could not find the '([^']+)' column/i);
-  if (pgrstMatch?.[1]) return pgrstMatch[1];
-  const pgMatch = msg.match(/"([^"]+)"/) || msg.match(/column ['"](.+?)['"]/i);
-  return pgMatch?.[1] || null;
-}
-
-async function upsertSaleWithFallbackColumns(salePayload: any): Promise<{ error: any }> {
-  let payload = buildSanitizedSaleUpsertPayload(salePayload);
-  for (let attempt = 0; attempt < 15; attempt++) {
-    const { error } = await supabase.from('sales').upsert(payload, { onConflict: 'id' });
-    if (!error) return { error: null };
-    if (error.code === '23514' || String(error.message || '').includes('installment_frequency')) {
-      payload = { ...payload, installment_frequency: 'Mensal' };
-      continue;
-    }
-    if (error.code === '42703' || error.code === 'PGRST204' || String(error.message || '').includes('column')) {
-      const col = extractMissingCol(error);
-      if (col && col in payload) {
-        delete payload[col];
-        continue;
-      }
-    }
-    return { error };
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 12000): Promise<Response> {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return { error: null };
 }
 
 /**
@@ -486,219 +479,215 @@ export function getPendingQueueLength(): number {
 }
 
 /**
- * Replays queued offline operations against Supabase with idempotency and retry backoff
+ * Replays queued offline operations against Cloud DB / Cloudflare D1 endpoints with idempotency and retry backoff
  */
-export async function replaySyncQueue(): Promise<{ processed: number; remaining: number }> {
+export async function replaySyncQueue(force = false): Promise<{ processed: number; remaining: number }> {
   if (isProcessing) return { processed: 0, remaining: getLocalStorageQueue().length };
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return { processed: 0, remaining: getLocalStorageQueue().length };
-  if (!isSupabaseConfigured()) return { processed: 0, remaining: 0 };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { processed: 0, remaining: getLocalStorageQueue().length };
+  }
 
   const queue = await loadPendingQueue();
   if (queue.length === 0) return { processed: 0, remaining: 0 };
 
+  const bases = getCloudSyncApiBases();
   isProcessing = true;
   let processedCount = 0;
   const remainingQueue: QueueItem[] = [];
   const nowTs = Date.now();
 
-  for (const item of queue) {
-    // Jittered exponential backoff: prevent concurrent retry spikes across queued items
-    if (item.attempts > 0 && item.lastAttemptTs) {
-      const baseWait = Math.min(3000 * Math.pow(1.5, item.attempts), 60000);
-      const jitter = Math.floor(Math.random() * 500);
-      if (nowTs - item.lastAttemptTs < baseWait + jitter) {
-        remainingQueue.push(item);
-        continue;
-      }
-    }
-
-    try {
-      item.lastAttemptTs = nowTs;
-
-      if (item.action === 'upsert' || item.action === 'update') {
-        const payloadToSync = item.payload;
-
-        // Guard: skip/discard mutations for records already deleted locally
-        if (payloadToSync?.id && isRecordDeletedLocally(item.table, payloadToSync.id)) {
-          processedCount++;
+  try {
+    for (const item of queue) {
+      // Jittered exponential backoff unless forced (e.g. online/wakeup trigger)
+      if (!force && item.attempts > 0 && item.lastAttemptTs) {
+        const baseWait = Math.min(2000 * Math.pow(1.5, item.attempts), 30000);
+        const jitter = Math.floor(Math.random() * 400);
+        if (nowTs - item.lastAttemptTs < baseWait + jitter) {
+          remainingQueue.push(item);
           continue;
         }
+      }
 
-        let parsedPayments: any = {};
-        if (item.table === 'sales') {
-          try {
-            parsedPayments = typeof payloadToSync.custom_payments === 'string'
-              ? JSON.parse(payloadToSync.custom_payments || '{}')
-              : (payloadToSync.custom_payments || {});
-          } catch {
-            parsedPayments = {};
-          }
-        }
+      try {
+        item.lastAttemptTs = nowTs;
+        const recordId = item.payload?.id;
 
-        const { error } = item.table === 'sales' ? await supabase.rpc('rpc_merge_sale_payments', {
-          p_sale_id: payloadToSync.id,
-          p_new_payments: parsedPayments,
-          p_signature_data: payloadToSync.signature_data,
-          p_signed_at: payloadToSync.signed_at,
-          p_signed_ip: payloadToSync.signed_ip
-        }) : await supabase.from(item.table).upsert(payloadToSync, { onConflict: 'id' });
-
-        if (error) {
-          const errMsg = String(error?.message || '');
-          const isSaleNotFound = item.table === 'sales' && (error?.code === 'P0002' || /venda inexistente/i.test(errMsg));
-
-          if (isSaleNotFound) {
-            if (isRecordDeletedLocally('sales', payloadToSync?.id)) {
-              processedCount++;
-              continue;
-            }
-
-            const localSale = getLocalFallbackSaleRecord(payloadToSync?.id);
-            const mergedSale = localSale ? { ...localSale, ...payloadToSync } : payloadToSync;
-            const hasCompleteSale =
-              mergedSale &&
-              mergedSale.sell_price !== undefined &&
-              (Boolean(localSale) || Boolean(mergedSale.sale_date) || Boolean(mergedSale.client_id) || Array.isArray(mergedSale.items));
-
-            if (hasCompleteSale && item.action === 'upsert') {
-              const { error: upsertErr } = await upsertSaleWithFallbackColumns(mergedSale);
-              if (!upsertErr) {
-                processedCount++;
-                broadcastLocalChange('sales');
-                continue;
-              }
-              console.warn(`[SyncQueue] Fallback upsert failed for sales (${payloadToSync.id}):`, upsertErr);
-              item.attempts += 1;
-              item.error = upsertErr.message;
-              if (item.attempts < 25) {
-                remainingQueue.push(item);
-              } else {
-                await logSyncConflict(item.table, item.payload.id, 'timestamp_override', 'Max retries reached after P0002 upsert fallback', { error: upsertErr.message, item });
-              }
-              continue;
-            }
-
-            // Orphaned/stale update for a sale that no longer exists on the server: discard cleanly instead of retrying P0002 forever
-            await logSyncConflict('sales', payloadToSync.id, 'timestamp_override', 'Venda inexistente no servidor (P0002); pendência órfã descartada', {
-              error: errMsg,
-              action: item.action,
-            });
+        if (item.action === 'upsert' || item.action === 'update') {
+          if (recordId && isRecordDeletedLocally(item.table, recordId)) {
             processedCount++;
             continue;
           }
 
-          // Fallback when rpc_merge_sale_payments rejects legacy numeric keys in custom_payments (e.g. {"1": 107.33})
-          const isLegacyPaymentFormat = item.table === 'sales' && /pagamento inv[aá]lido|p_new_payments/i.test(errMsg);
-          if (isLegacyPaymentFormat) {
-            const localSale = getLocalFallbackSaleRecord(payloadToSync?.id);
-            const mergedSale = localSale ? { ...localSale, ...payloadToSync } : payloadToSync;
-            const patchPayload = buildSanitizedSaleUpsertPayload(mergedSale);
-            const { error: directErr } = localSale || mergedSale.sell_price !== undefined
-              ? await upsertSaleWithFallbackColumns(mergedSale)
-              : await supabase.from('sales').update(patchPayload).eq('id', payloadToSync.id);
-
-            if (!directErr) {
-              processedCount++;
-              broadcastLocalChange('sales');
-              continue;
+          let payloadToSync = { ...(item.payload || {}) };
+          if (recordId) {
+            const localRecord = getLocalFallbackRecord(item.table, recordId);
+            if (localRecord) {
+              payloadToSync = item.table === 'sales'
+                ? mergeFinancialSaleData(localRecord, payloadToSync)
+                : { ...localRecord, ...payloadToSync };
             }
           }
+          if (!payloadToSync.updated_at) {
+            payloadToSync.updated_at = item.timestamp || new Date().toISOString();
+          }
 
-          // Fallback for missing columns (e.g. 42703: column "updated_at" of relation "sales" does not exist)
-          const isColumnMissing = error?.code === '42703' || error?.code === 'PGRST204' || /does not exist|column|Could not find/i.test(errMsg);
-          if (isColumnMissing) {
-            if (item.table === 'sales') {
-              const localSale = getLocalFallbackSaleRecord(payloadToSync?.id);
-              const mergedSale = localSale ? { ...localSale, ...payloadToSync } : payloadToSync;
-              const { error: fallbackErr } = await upsertSaleWithFallbackColumns(mergedSale);
-              if (!fallbackErr) {
-                processedCount++;
-                broadcastLocalChange('sales');
-                continue;
-              }
-            } else {
-              const missingCol = extractMissingCol(error);
-              if (missingCol && missingCol in payloadToSync) {
-                delete payloadToSync[missingCol];
-                const { error: retryErr } = await supabase.from(item.table).upsert(payloadToSync, { onConflict: 'id' });
-                if (!retryErr) {
-                  processedCount++;
-                  broadcastLocalChange(item.table);
-                  continue;
+          const isUpdateOnly = item.action === 'update' && recordId && Object.keys(payloadToSync).length <= 4;
+          let syncedAtLeastOne = false;
+          let lastErrorMsg = '';
+
+          const results = await Promise.all(
+            bases.map(async (base) => {
+              try {
+                const endpoint = isUpdateOnly
+                  ? `${base}/api/cloud-db/${encodeURIComponent(item.table)}/${encodeURIComponent(recordId)}`
+                  : `${base}/api/cloud-db/${encodeURIComponent(item.table)}`;
+                const res = await fetchWithTimeout(
+                  endpoint,
+                  {
+                    method: isUpdateOnly ? 'PUT' : 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payloadToSync),
+                  },
+                  12000
+                );
+                if (!res.ok) {
+                  lastErrorMsg = `HTTP ${res.status}`;
+                  return false;
                 }
+                const json = await res.json().catch(() => ({}));
+                if (json?.success === false) {
+                  lastErrorMsg = json?.error || 'Falha retornada pelo servidor';
+                  return false;
+                }
+                return true;
+              } catch (err: any) {
+                lastErrorMsg = err?.message || 'Erro de rede';
+                return false;
               }
+            })
+          );
+
+          syncedAtLeastOne = results.some(Boolean);
+
+          if (syncedAtLeastOne) {
+            processedCount++;
+            broadcastLocalChange(item.table);
+          } else {
+            item.attempts += 1;
+            item.error = lastErrorMsg || 'Falha ao sincronizar com a nuvem';
+            if (item.attempts < 40) {
+              remainingQueue.push(item);
+            } else {
+              await logSyncConflict(
+                item.table,
+                String(recordId || item.id),
+                'timestamp_override',
+                'Max retries reached during cloud replay',
+                { error: item.error, item }
+              );
             }
           }
+        } else if (item.action === 'delete') {
+          const delId = item.payload?.id;
+          if (!delId) {
+            processedCount++;
+            continue;
+          }
 
-          console.warn(`[SyncQueue] Replay error for ${item.table} (${item.payload.id}):`, error);
-          item.attempts += 1;
-          item.error = error.message;
-          // Retain item for up to 25 retry attempts
-          if (item.attempts < 25) {
-            remainingQueue.push(item);
+          let deletedRemote = false;
+          let lastErrorMsg = '';
+
+          const results = await Promise.all(
+            bases.map(async (base) => {
+              try {
+                const res = await fetchWithTimeout(
+                  `${base}/api/cloud-db/${encodeURIComponent(item.table)}/${encodeURIComponent(delId)}`,
+                  { method: 'DELETE' },
+                  10000
+                );
+                return res.ok || res.status === 404;
+              } catch (err: any) {
+                lastErrorMsg = err?.message || 'Erro de rede';
+                return false;
+              }
+            })
+          );
+
+          deletedRemote = results.some(Boolean);
+          if (deletedRemote) {
+            processedCount++;
+            broadcastLocalChange(item.table);
           } else {
-            await logSyncConflict(item.table, item.payload.id, 'timestamp_override', 'Max retries reached', { error: error.message, item });
+            item.attempts += 1;
+            item.error = lastErrorMsg || 'Falha ao remover item na nuvem';
+            if (item.attempts < 40) {
+              remainingQueue.push(item);
+            }
           }
-        } else {
-          processedCount++;
-          broadcastLocalChange(item.table);
         }
-      } else if (item.action === 'delete') {
-        const { error } = await supabase.from(item.table).delete().eq('id', item.payload.id);
-        if (error) {
-          console.warn(`[SyncQueue] Delete error for ${item.table}:`, error);
-          item.attempts += 1;
-          item.error = error.message;
-          if (item.attempts < 25) {
-            remainingQueue.push(item);
-          }
-        } else {
-          processedCount++;
-          broadcastLocalChange(item.table);
+      } catch (err: any) {
+        console.warn(`[SyncQueue] Exception replaying item:`, err);
+        item.attempts += 1;
+        item.error = err?.message || 'Unknown error';
+        if (item.attempts < 40) {
+          remainingQueue.push(item);
         }
-      }
-    } catch (err: any) {
-      console.warn(`[SyncQueue] Exception replaying item:`, err);
-      item.attempts += 1;
-      item.error = err?.message || 'Unknown error';
-      if (item.attempts < 25) {
-        remainingQueue.push(item);
       }
     }
+  } finally {
+    await persistQueue(remainingQueue);
+    isProcessing = false;
   }
-
-  await persistQueue(remainingQueue);
-  isProcessing = false;
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('godshop_sync_queue_updated', { detail: { queueLength: remainingQueue.length } }));
+    if (processedCount > 0) {
+      window.dispatchEvent(new CustomEvent('cloud_sync_completed', { detail: { replayed: processedCount } }));
+    }
   }
 
   return { processed: processedCount, remaining: remainingQueue.length };
 }
 
 /**
- * Initializes auto-replay listeners when device comes online or regains focus
+ * Initializes auto-replay listeners when device comes online, regains focus, or ticks periodically
  */
 export function initSyncQueueAutoReplay() {
   if (typeof window === 'undefined') return () => {};
 
-  const handleOnline = () => {
-    replaySyncQueue().catch(err => console.warn('[SyncQueue] Auto replay warn:', err));
+  const handleTrigger = () => {
+    replaySyncQueue(true).catch(err => console.warn('[SyncQueue] Auto replay warn:', err));
   };
 
-  window.addEventListener('online', handleOnline);
-  window.addEventListener('focus', handleOnline);
-  
+  const handleVisibility = () => {
+    if (document.visibilityState === 'visible') {
+      handleTrigger();
+    }
+  };
+
+  window.addEventListener('online', handleTrigger);
+  window.addEventListener('focus', handleTrigger);
+  window.addEventListener('godshop_trigger_realtime_sync', handleTrigger);
+  document.addEventListener('visibilitychange', handleVisibility);
+
+  const retryTimer = window.setInterval(() => {
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false && getPendingQueueLength() > 0) {
+      replaySyncQueue(false).catch(() => {});
+    }
+  }, 15000);
+
   // Initial load and replay
   loadPendingQueue().then((q) => {
-    if (navigator.onLine && q.length > 0) {
-      replaySyncQueue().catch(() => {});
+    if ((typeof navigator === 'undefined' || navigator.onLine !== false) && q.length > 0) {
+      replaySyncQueue(true).catch(() => {});
     }
   });
 
   return () => {
-    window.removeEventListener('online', handleOnline);
-    window.removeEventListener('focus', handleOnline);
+    window.removeEventListener('online', handleTrigger);
+    window.removeEventListener('focus', handleTrigger);
+    window.removeEventListener('godshop_trigger_realtime_sync', handleTrigger);
+    document.removeEventListener('visibilitychange', handleVisibility);
+    window.clearInterval(retryTimer);
   };
 }

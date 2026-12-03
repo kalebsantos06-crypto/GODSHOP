@@ -319,15 +319,56 @@ export function getCalculatedInstallments(
   return list;
 }
 
+const clientsIndexCache = new WeakMap<
+  any[],
+  {
+    byId: Map<string, any>;
+    byName: Map<string, any>;
+    byCpf: Map<string, any>;
+    byPhone: Map<string, any>;
+  }
+>();
+
+function getClientsIndex(clientsList: any[]) {
+  let cached = clientsIndexCache.get(clientsList);
+  if (cached) return cached;
+  const byId = new Map<string, any>();
+  const byName = new Map<string, any>();
+  const byCpf = new Map<string, any>();
+  const byPhone = new Map<string, any>();
+  for (const c of clientsList) {
+    if (!c) continue;
+    if (c.id && !byId.has(c.id)) byId.set(c.id, c);
+    if (c.name) {
+      const normName = String(c.name).trim().toLowerCase();
+      if (normName && !byName.has(normName)) byName.set(normName, c);
+    }
+    if (c.cpf) {
+      const normCpf = String(c.cpf).replace(/\D/g, '');
+      if (normCpf && !byCpf.has(normCpf)) byCpf.set(normCpf, c);
+    }
+    if (c.phone) {
+      const normPhone = String(c.phone).replace(/\D/g, '');
+      if (normPhone && !byPhone.has(normPhone)) byPhone.set(normPhone, c);
+    }
+  }
+  cached = { byId, byName, byCpf, byPhone };
+  clientsIndexCache.set(clientsList, cached);
+  return cached;
+}
+
 /**
  * Robustly resolves client information for a sale across ID, embedded objects, name, or flat fields.
  */
 export function getSaleClient(sale: any, clientsList: any[] = []) {
   if (!sale) return null;
 
+  const hasClients = Array.isArray(clientsList) && clientsList.length > 0;
+  const idx = hasClients ? getClientsIndex(clientsList) : null;
+
   // 1. Match by client_id in clients list
-  if (sale.client_id && clientsList && clientsList.length > 0) {
-    const foundById = clientsList.find((c: any) => c && c.id === sale.client_id);
+  if (sale.client_id && idx) {
+    const foundById = idx.byId.get(sale.client_id);
     if (foundById) return foundById;
   }
 
@@ -347,21 +388,21 @@ export function getSaleClient(sale: any, clientsList: any[] = []) {
 
   // 3. Match by name in clients list
   const saleName = sale.client_name || sale.client?.name;
-  if (saleName && clientsList && clientsList.length > 0) {
-    const foundByName = clientsList.find((c: any) => c && c.name?.trim().toLowerCase() === saleName.trim().toLowerCase());
+  if (saleName && idx) {
+    const foundByName = idx.byName.get(String(saleName).trim().toLowerCase());
     if (foundByName) return foundByName;
   }
 
   // 4. Match by CPF or Phone in clients list
   const saleCpf = sale.client_cpf || sale.client?.cpf;
   const salePhone = sale.client_phone || sale.client?.phone || sale.phone;
-  if (clientsList && clientsList.length > 0) {
+  if (idx) {
     if (saleCpf) {
-      const foundByCpf = clientsList.find((c: any) => c && c.cpf && c.cpf.replace(/\D/g, '') === saleCpf.replace(/\D/g, ''));
+      const foundByCpf = idx.byCpf.get(String(saleCpf).replace(/\D/g, ''));
       if (foundByCpf) return foundByCpf;
     }
     if (salePhone) {
-      const foundByPhone = clientsList.find((c: any) => c && c.phone && c.phone.replace(/\D/g, '') === salePhone.replace(/\D/g, ''));
+      const foundByPhone = idx.byPhone.get(String(salePhone).replace(/\D/g, ''));
       if (foundByPhone) return foundByPhone;
     }
   }

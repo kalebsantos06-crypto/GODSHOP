@@ -145,7 +145,7 @@ class BackgroundService {
     console.log('[BackgroundService] Executando backup diário...');
     try {
       const data = await backupService.exportData();
-      const jsonStr = JSON.stringify(data, null, 2);
+      const jsonStr = JSON.stringify(data);
       const dateStr = new Date().toISOString().slice(0, 10);
       const fileName = `backup_diario_godshop_${dateStr}.json`;
 
@@ -226,6 +226,15 @@ class BackgroundService {
   }
 
   private async triggerSync(): Promise<void> {
+    try {
+      const [{ replaySyncQueue }, { triggerRealtimeSyncNow }] = await Promise.all([
+        import('./syncQueue'),
+        import('./realtime'),
+      ]);
+      await replaySyncQueue(true).catch(() => {});
+      triggerRealtimeSyncNow();
+    } catch {}
+
     for (const callback of this.onSyncCallbacks) {
       try {
         await callback();

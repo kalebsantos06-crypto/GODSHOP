@@ -49,6 +49,7 @@ export default defineConfig(({ command }) => ({
       'react/jsx-dev-runtime',
       'react-router-dom',
       '@tanstack/react-query',
+      'recharts',
     ],
   },
   optimizeDeps: {
@@ -65,7 +66,6 @@ export default defineConfig(({ command }) => ({
       'date-fns',
       'date-fns/locale',
       'sonner',
-      '@supabase/supabase-js',
       'recharts',
       'motion',
       'motion/react',
@@ -90,6 +90,7 @@ export default defineConfig(({ command }) => ({
     target: ['es2020', 'chrome87', 'safari14'],
     minify: 'esbuild',
     cssCodeSplit: true,
+    reportCompressedSize: false,
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {

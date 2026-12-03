@@ -52,8 +52,6 @@ export default function Layout() {
   // Notifications state
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [notifTab, setNotifTab] = useState<'recent' | 'all'>('recent');
-  const [activeFloatingNotif, setActiveFloatingNotif] = useState<NotificationItem | null>(null);
-  const [activeScreenBanner, setActiveScreenBanner] = useState<InAppNotificationRecord | null>(null);
   const [notifConfig, setNotifConfig] = useState<NotificationSettingsConfig>(() => getNotificationConfig());
   const [notifFeedList, setNotifFeedList] = useState<InAppNotificationRecord[]>(() => getInAppNotificationFeed());
   const [notifPermission, setNotifPermission] = useState<string>('default');
@@ -94,18 +92,12 @@ export default function Layout() {
   }, []);
   const [isNotifGuideOpen, setIsNotifGuideOpen] = useState(false);
 
-  // Fetch data for notifications
+  // Fetch data for notifications (realtime.ts invalidates automatically on remote changes)
   const { data: salesList = [] } = useQuery({
     queryKey: ['sales'],
     queryFn: () => db.sales.list(),
     enabled: isAuthenticated,
-    refetchInterval: (query) => {
-      const data = query.state.data as any[] | undefined;
-      if (Array.isArray(data) && data.some(s => !s.signature_data && !s.signed_at)) {
-        return 20000;
-      }
-      return 60000;
-    },
+    staleTime: 1000 * 60 * 2,
   });
 
   const { data: clientsList = [] } = useQuery({
@@ -137,7 +129,8 @@ export default function Layout() {
     },
     enabled: isAuthenticated,
     staleTime: 30000,
-    refetchInterval: 45000,
+    refetchInterval: 60000,
+    refetchIntervalInBackground: false,
   });
 
   // Compile notifications list using unified real-time calculation engine (memoized)
@@ -149,6 +142,14 @@ export default function Layout() {
     () => new Map<string, any>((salesList || []).map((s: any) => [s.id, s])),
     [salesList]
   );
+  const clientsByIdRef = useRef(clientsById);
+  const salesByIdRef = useRef(salesById);
+  useEffect(() => {
+    clientsByIdRef.current = clientsById;
+  }, [clientsById]);
+  useEffect(() => {
+    salesByIdRef.current = salesById;
+  }, [salesById]);
 
   const notifications: NotificationItem[] = useMemo(
     () =>
@@ -392,45 +393,16 @@ export default function Layout() {
     }
   };
 
-  // Synchronize and trigger floating system-style reminders
+  // Synchronize native background notifications
   useEffect(() => {
     if (isAuthenticated && recentNotifications.length > 0) {
-      // 1. Native OS notification bar triggers (runs once per new ID)
       processNativeNotifications();
-
-      // 2. Beautiful floating system island popup on page load
-      if (notifConfig.floatingPopupEnabled) {
-        const sessionSeen = JSON.parse(sessionStorage.getItem('godshop_session_seen_alerts') || '[]');
-        const firstUnseen = recentNotifications.find(n => !sessionSeen.includes(n.id));
-        if (firstUnseen) {
-          setActiveFloatingNotif(firstUnseen);
-          sessionStorage.setItem('godshop_session_seen_alerts', JSON.stringify([...sessionSeen, firstUnseen.id]));
-          const timer = setTimeout(() => {
-            setActiveFloatingNotif(null);
-          }, 12000);
-          return () => clearTimeout(timer);
-        }
-      }
     }
-  }, [isAuthenticated, recentNotifications.length, allNotifications.length, notifPermission, notifConfig.floatingPopupEnabled, notifConfig.enabled]);
+  }, [isAuthenticated, recentNotifications.length, allNotifications.length, notifPermission, notifConfig.enabled]);
 
-  // Global listener for in-app phone-screen banners & realtime remote client registrations (APK/EXE/Web)
+  // Global listener for realtime remote client registrations (APK/EXE/Web)
   useEffect(() => {
     if (!isAuthenticated) return;
-
-    let bannerTimer: any = null;
-
-    const handleInAppNotif = (e: any) => {
-      const record: InAppNotificationRecord | undefined = e?.detail;
-      if (!record) return;
-      const cfg = getNotificationConfig();
-      if (!cfg.floatingPopupEnabled) return;
-      setActiveScreenBanner(record);
-      if (bannerTimer) clearTimeout(bannerTimer);
-      bannerTimer = setTimeout(() => {
-        setActiveScreenBanner(null);
-      }, 9000);
-    };
 
     const handleRealtimeChange = (e: any) => {
       const detail = e?.detail;
@@ -511,8 +483,8 @@ export default function Layout() {
               notifiedSigs.push(newRecord.id);
               localStorage.setItem('godshop_notified_signature_ids', JSON.stringify(notifiedSigs.slice(-200)));
               const saleObj = newRecord.sale_data?.sale || newRecord;
-              const matchedSale = salesById.get(newRecord.id) || saleObj;
-              const matchedClient = matchedSale?.client_id ? clientsById.get(matchedSale.client_id) : undefined;
+              const matchedSale = salesByIdRef.current.get(newRecord.id) || saleObj;
+              const matchedClient = matchedSale?.client_id ? clientsByIdRef.current.get(matchedSale.client_id) : undefined;
               const signerName =
                 newRecord.client_name ||
                 newRecord.sale_data?.client?.name ||
@@ -546,14 +518,11 @@ export default function Layout() {
       }
     };
 
-    window.addEventListener('godshop_inapp_notification', handleInAppNotif);
     window.addEventListener('supabase_realtime_change', handleRealtimeChange);
     return () => {
-      if (bannerTimer) clearTimeout(bannerTimer);
-      window.removeEventListener('godshop_inapp_notification', handleInAppNotif);
       window.removeEventListener('supabase_realtime_change', handleRealtimeChange);
     };
-  }, [isAuthenticated, queryClient, salesList, clientsList]);
+  }, [isAuthenticated, queryClient]);
 
   // Detect completed signatures across cloud polling / offline sync (when client signs via /#/assinar/:id)
   useEffect(() => {
@@ -781,24 +750,29 @@ export default function Layout() {
   }, [theme]);
 
   useEffect(() => {
+    const mainElement = mainRef.current;
+    if (!mainElement) return;
+    let rafId = 0;
+
     const handleScroll = () => {
-      if (mainRef.current) {
-        setShowScrollTop(mainRef.current.scrollTop > 300);
-      }
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        const el = mainRef.current;
+        if (!el) return;
+        const shouldShow = el.scrollTop > 300;
+        setShowScrollTop((prev) => (prev === shouldShow ? prev : shouldShow));
+      });
     };
 
-    const mainElement = mainRef.current;
-    if (mainElement) {
-      mainElement.addEventListener('scroll', handleScroll);
-    }
+    mainElement.addEventListener('scroll', handleScroll, { passive: true });
     return () => {
-      if (mainElement) {
-        mainElement.removeEventListener('scroll', handleScroll);
-      }
+      mainElement.removeEventListener('scroll', handleScroll);
+      if (rafId) window.cancelAnimationFrame(rafId);
     };
   }, []);
 
-  // Bi-directional horizontal wheel scroll support for tables and tabs
+  // Bi-directional horizontal wheel scroll support for tables and tabs (layout-thrash free)
   useEffect(() => {
     const handleHorizontalWheel = (e: WheelEvent) => {
       // If user is already scrolling with horizontal tilt/touchpad (deltaX) or holding Shift, native handler does it
@@ -809,20 +783,23 @@ export default function Layout() {
 
       let current: HTMLElement | null = target;
       while (current && current !== document.body && current !== document.documentElement) {
-        const style = window.getComputedStyle(current);
-        const overflowX = style.overflowX;
-        const isHorizontalScrollable = (overflowX === 'auto' || overflowX === 'scroll') && current.scrollWidth > current.clientWidth + 2;
-        const isVerticalScrollable = (style.overflowY === 'auto' || style.overflowY === 'scroll') && current.scrollHeight > current.clientHeight + 2;
+        // Fast pre-check before touching getComputedStyle to avoid synchronous style recalcs on normal scrolls
+        if (current.scrollWidth > current.clientWidth + 2) {
+          const style = window.getComputedStyle(current);
+          const overflowX = style.overflowX;
+          const isHorizontalScrollable = overflowX === 'auto' || overflowX === 'scroll';
+          const isVerticalScrollable = (style.overflowY === 'auto' || style.overflowY === 'scroll') && current.scrollHeight > current.clientHeight + 2;
 
-        if (isHorizontalScrollable && !isVerticalScrollable) {
-          const delta = e.deltaY || e.deltaX;
-          const canScrollLeft = current.scrollLeft > 0 && delta < 0;
-          const canScrollRight = current.scrollLeft < (current.scrollWidth - current.clientWidth - 1) && delta > 0;
+          if (isHorizontalScrollable && !isVerticalScrollable) {
+            const delta = e.deltaY || e.deltaX;
+            const canScrollLeft = current.scrollLeft > 0 && delta < 0;
+            const canScrollRight = current.scrollLeft < (current.scrollWidth - current.clientWidth - 1) && delta > 0;
 
-          if (canScrollLeft || canScrollRight) {
-            current.scrollLeft += delta;
-            e.preventDefault();
-            return;
+            if (canScrollLeft || canScrollRight) {
+              current.scrollLeft += delta;
+              e.preventDefault();
+              return;
+            }
           }
         }
         current = current.parentElement;
@@ -985,163 +962,7 @@ export default function Layout() {
         theme === 'dark' ? 'dark' : ''
       )}
     >
-      {/* Real Smartphone-Style Floating Notification Banner (Client / System Events) */}
-      {activeScreenBanner && !activeFloatingNotif && (
-        <div className="fixed top-4 left-4 right-4 sm:left-auto sm:right-4 sm:w-96 z-[9999] animate-in slide-in-from-top-12 duration-300">
-          <div className={cn(
-            "p-4 rounded-2xl border shadow-[0_25px_50px_-12px_rgba(0,0,0,0.45)] backdrop-blur-md transition-all relative flex flex-col gap-3",
-            theme === 'dark'
-              ? "bg-zinc-950/95 border-emerald-500/25 text-white"
-              : "bg-white/95 border-emerald-500/25 text-zinc-900 shadow-xl"
-          )}>
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className={cn(
-                  "p-2 rounded-xl border shrink-0",
-                  activeScreenBanner.category === 'signature'
-                    ? "bg-amber-500/15 text-amber-400 border-amber-500/30"
-                    : "bg-emerald-500/10 text-emerald-500 border-emerald-500/20"
-                )}>
-                  {activeScreenBanner.category === 'signature' ? (
-                    <FileCheck className="h-5 w-5" />
-                  ) : activeScreenBanner.category === 'client' || activeScreenBanner.category === 'remote_client' ? (
-                    <UserCheck className="h-5 w-5" />
-                  ) : (
-                    <Bell className="h-5 w-5" />
-                  )}
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className={cn(
-                      "font-extrabold text-[10px] tracking-widest uppercase",
-                      activeScreenBanner.category === 'signature' ? "text-amber-400" : "text-emerald-500"
-                    )}>
-                      {activeScreenBanner.category === 'signature' ? 'ASSINATURA CONCLUÍDA' : 'GODSHOP ALERTA'}
-                    </span>
-                    <span className="text-[10px] text-muted-foreground font-medium">Agora</span>
-                  </div>
-                  <h5 className="font-bold text-sm truncate">{activeScreenBanner.title}</h5>
-                </div>
-              </div>
-              <button
-                onClick={() => setActiveScreenBanner(null)}
-                className="p-1.5 rounded-lg hover:bg-muted/20 transition-colors cursor-pointer shrink-0"
-                aria-label="Fechar alerta"
-              >
-                <X className="h-4 w-4 opacity-70 hover:opacity-100" />
-              </button>
-            </div>
 
-            <p className="text-xs text-muted-foreground leading-relaxed">
-              {activeScreenBanner.body}
-            </p>
-
-            <div className="flex gap-2">
-              <button
-                onClick={() => setActiveScreenBanner(null)}
-                className="flex-1 py-2 text-xs font-semibold bg-muted/40 hover:bg-muted/60 rounded-xl border border-border transition cursor-pointer text-center"
-              >
-                Fechar
-              </button>
-              <Link
-                to={activeScreenBanner.route || '/clients'}
-                onClick={() => setActiveScreenBanner(null)}
-                className="flex-1 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer text-center"
-              >
-                Abrir Aba
-                <ExternalLink className="h-3.5 w-3.5" />
-              </Link>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Real Smartphone-Style Floating Notification Banner */}
-      {activeFloatingNotif && (
-        <div className="fixed top-4 left-4 right-4 sm:left-auto sm:right-4 sm:w-96 z-[9999] animate-in slide-in-from-top-12 duration-500">
-          <div className={cn(
-            "p-4 rounded-2xl border shadow-[0_25px_50px_-12px_rgba(0,0,0,0.5)] backdrop-blur-md transition-all relative flex flex-col gap-3",
-            theme === 'dark' 
-              ? "bg-zinc-950/95 border-white/10 text-white" 
-              : "bg-white/95 border-black/10 text-zinc-900 shadow-xl"
-          )}>
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-emerald-500/10 text-emerald-500 rounded-xl border border-emerald-500/20">
-                  <Bell className="h-5 w-5 animate-bounce" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-extrabold text-[10px] tracking-widest uppercase text-emerald-500">GODSHOP NOTIFICAÇÃO</span>
-                    <span className="h-1 w-1 rounded-full bg-zinc-500"></span>
-                    <span className="text-[10px] text-muted-foreground font-medium">Agora mesmo</span>
-                  </div>
-                  <h5 className="font-bold text-sm">Lembrete de Vencimento!</h5>
-                </div>
-              </div>
-              <button 
-                onClick={() => setActiveFloatingNotif(null)}
-                className="p-1 rounded-lg hover:bg-muted/15 transition-colors cursor-pointer"
-              >
-                <X className="h-4 w-4 opacity-60 hover:opacity-100" />
-              </button>
-            </div>
-
-            <div className="space-y-1 pl-1">
-              <p className="text-xs font-semibold">
-                A <span className="text-emerald-500 font-bold">{activeFloatingNotif.installmentIndex}ª parcela</span> de <span className="font-bold underline decoration-emerald-500">{activeFloatingNotif.clientName}</span> está pendente!
-              </p>
-              <p className="text-[11px] text-muted-foreground">
-                Item: {activeFloatingNotif.itemName} • Vence: <span className="font-bold text-amber-500">{
-                  activeFloatingNotif.daysDiff === 0 ? "HOJE" : 
-                  activeFloatingNotif.daysDiff === 1 ? "AMANHÃ" : 
-                  activeFloatingNotif.daysDiff === 2 ? "EM 2 DIAS" : 
-                  activeFloatingNotif.daysDiff === 3 ? "EM 3 DIAS" : 
-                  activeFloatingNotif.daysDiff === -1 ? "ONTEM" : 
-                  activeFloatingNotif.daysDiff === -2 ? "HÁ 2 DIAS" : 
-                  activeFloatingNotif.daysDiff === -3 ? "HÁ 3 DIAS" : 
-                  `há ${Math.abs(activeFloatingNotif.daysDiff)} dias`
-                }</span>
-              </p>
-            </div>
-
-            <div className="flex items-center justify-between bg-muted/30 px-3 py-2.5 rounded-xl border border-muted/20">
-              <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Valor Cobrado</span>
-              <span className="font-black text-emerald-500 text-lg">{formatBRL(activeFloatingNotif.expectedAmount)}</span>
-            </div>
-
-            <div className="flex gap-2">
-              <button
-                onClick={() => setActiveFloatingNotif(null)}
-                className="flex-1 py-2 text-xs font-semibold bg-muted/40 hover:bg-muted/60 rounded-xl border border-muted/20 transition cursor-pointer text-center"
-              >
-                Lembrar Depois
-              </button>
-              
-              {activeFloatingNotif.clientPhone ? (
-                <a
-                  href={`https://api.whatsapp.com/send?phone=${activeFloatingNotif.clientPhone}&text=${encodeURIComponent(
-                    `Olá, *${activeFloatingNotif.clientName}*! 😊 Aqui é a *${layoutAttendantName}*, assistente virtual da *GODSHOP*. (Esta é uma mensagem automática)\n\nPassando para lembrar que a *${activeFloatingNotif.installmentIndex}ª Parcela* de *${formatBRL(activeFloatingNotif.expectedAmount)}* referente à compra do *${activeFloatingNotif.itemName}* ` +
-                    (activeFloatingNotif.daysDiff === 0 ? "vence *HOJE*!" : activeFloatingNotif.daysDiff === 1 ? "vence *AMANHÃ*!" : activeFloatingNotif.daysDiff === 2 ? "vence em *2 DIAS*!" : activeFloatingNotif.daysDiff === 3 ? "vence em *3 DIAS*!" : activeFloatingNotif.daysDiff === -1 ? "venceu *ONTEM*. Caso já tenha pago, favor desconsiderar." : activeFloatingNotif.daysDiff === -2 ? "venceu há *2 DIAS*. Caso já tenha pago, favor desconsiderar." : activeFloatingNotif.daysDiff === -3 ? "venceu há *3 DIAS*. Caso já tenha pago, favor desconsiderar." : `venceu em ${format(typeof activeFloatingNotif.dueDate === 'string' ? parseLocalDate(activeFloatingNotif.dueDate) : activeFloatingNotif.dueDate, 'dd/MM/yyyy')}. Caso já tenha pago, favor desconsiderar.`) +
-                    `\n\nPor favor, realize o pagamento via Pix utilizando a chave abaixo:\n\n*${layoutPixInfo}*\n\nCaso já tenha realizado o pagamento, por favor desconsidere. Caso precise de ajuda, estamos à disposição! 🤍`
-                  )}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => setActiveFloatingNotif(null)}
-                  className="flex-1 py-2 text-xs font-black bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-500/10 transition cursor-pointer text-center"
-                >
-                  <MessageSquare className="h-3.5 w-3.5" />
-                  Cobrar WhatsApp
-                </a>
-              ) : (
-                <span className="flex-1 py-2 text-xs font-bold bg-muted text-muted-foreground rounded-xl flex items-center justify-center gap-1 text-[10px] select-none">
-                  Sem Telefone
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Fixed Background Layer with vibrant, luminous contrast */}
       <div 
@@ -1154,9 +975,9 @@ export default function Layout() {
         }}
       />
 
-      {/* Luminous Ambient Glow Overlay */}
-      <div className="fixed inset-0 pointer-events-none opacity-50 dark:opacity-40 mix-blend-screen z-0">
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[80%] h-[80%] rounded-full bg-emerald-500/10 blur-[150px]"></div>
+      {/* Luminous Ambient Glow Overlay (CSS radial-gradient replaces heavy blur-[150px] filter) */}
+      <div className="fixed inset-0 pointer-events-none opacity-60 dark:opacity-50 z-0">
+        <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(16,185,129,0.10)_0%,transparent_65%)]"></div>
       </div>
 
       {/* Header */}
@@ -1647,8 +1468,8 @@ export default function Layout() {
       {/* Bottom Navigation */}
       {isNavBarVisible ? (
         <nav className={cn(
-          "backdrop-blur-3xl border-t shrink-0 z-50 shadow-[0_-10px_40px_rgba(0,0,0,0.1)] transition-all duration-500 relative",
-          theme === 'dark' ? "bg-background/10 border-white/5 shadow-[0_-10px_40px_rgba(0,0,0,0.5)]" : "bg-white/60 border-black/5"
+          "backdrop-blur-md border-t shrink-0 z-50 shadow-[0_-10px_40px_rgba(0,0,0,0.1)] transition-all duration-300 relative",
+          theme === 'dark' ? "bg-slate-950/80 border-white/5 shadow-[0_-10px_40px_rgba(0,0,0,0.5)]" : "bg-white/85 border-black/5"
         )}>
           {/* Integrated Submenu Bar */}
           {activeSubMenu && navigation.find(n => n.name === activeSubMenu)?.subItems && (

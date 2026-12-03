@@ -1,4 +1,5 @@
 import React, { useMemo, useState, useEffect, Suspense, lazy } from 'react';
+import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
@@ -19,6 +20,8 @@ import {
   AlertCircle,
   FileText,
   Layers,
+  Calendar,
+  X,
 } from 'lucide-react';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
@@ -41,6 +44,7 @@ import {
   calculateReceivablesSummary,
   getSaleClient,
   getSaleReceivedCents,
+  getCalculatedInstallments,
   fromCents,
   toCents,
   parseLocalDate,
@@ -106,6 +110,7 @@ export default function ProfitManagement() {
   });
   const [isEditingGoal, setIsEditingGoal] = useState(false);
   const [goalInput, setGoalInput] = useState<string>(() => String(monthlyGoal));
+  const [isMonthlyModalOpen, setIsMonthlyModalOpen] = useState(false);
 
   const { data: sales = [], isLoading: loadingSales, refetch: refetchSales } = useQuery({
     queryKey: ['sales'],
@@ -329,12 +334,39 @@ export default function ProfitManagement() {
   );
 
   const summary = useMemo(() => {
-    const filteredSaleObjects = filteredRows.map((r) => r.sale);
-    const receivables = calculateReceivablesSummary(filteredSaleObjects, (s) =>
-      db.getProfit(s, iphones, consoles, products)
-    );
+    let totalRevenueCents = 0;
+    let totalReceivedCents = 0;
+    let totalProfitCents = 0;
+    let totalPendingProfitCents = 0;
+    let salesCost = 0;
+    let missingCostCount = 0;
 
-    const salesCost = filteredRows.reduce((sum, r) => sum + r.buyPrice, 0);
+    for (const r of filteredRows) {
+      const sellPriceCents = Math.max(0, toCents(r.sellPrice));
+      const profitCents = toCents(r.profit);
+      const receivedCents = Math.max(0, toCents(r.receivedAmount));
+      const remainingGrossCents = Math.max(0, sellPriceCents - receivedCents);
+
+      totalRevenueCents += sellPriceCents;
+      totalReceivedCents += receivedCents;
+      totalProfitCents += profitCents;
+      if (r.installments > 1 && sellPriceCents > 0 && remainingGrossCents > 0) {
+        const clampedRemaining = Math.min(sellPriceCents, remainingGrossCents);
+        totalPendingProfitCents += Math.round((profitCents * clampedRemaining) / sellPriceCents);
+      }
+      salesCost += r.buyPrice;
+      if (r.missingCost) missingCostCount += 1;
+    }
+
+    const receivables = {
+      totalRevenue: fromCents(totalRevenueCents),
+      totalReceived: fromCents(totalReceivedCents),
+      totalRemainingBalance: fromCents(Math.max(0, totalRevenueCents - totalReceivedCents)),
+      totalProfit: fromCents(totalProfitCents),
+      totalReceivedProfit: fromCents(totalProfitCents - totalPendingProfitCents),
+      totalPendingProfit: fromCents(totalPendingProfitCents),
+    };
+
     const accessoryRevenue = filteredAccessorySales.reduce((sum, a) => sum + (Number(a.total_price) || 0), 0);
     const accessoryProfit = filteredAccessorySales.reduce((sum, a) => sum + (Number(a.total_profit) || 0), 0);
     const accessoryCost = filteredAccessorySales.reduce(
@@ -353,7 +385,6 @@ export default function ProfitManagement() {
     const netProfitAfterGifts = totalProfit - giftDispatchCost;
     const avgMarginPct = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : 0;
     const roiPct = totalCost > 0 ? (totalProfit / totalCost) * 100 : 0;
-    const missingCostCount = filteredRows.filter((r) => r.missingCost).length;
 
     return {
       ...receivables,
@@ -373,7 +404,7 @@ export default function ProfitManagement() {
       roiPct,
       missingCostCount,
     };
-  }, [filteredRows, filteredAccessorySales, filteredGiftDispatches, filteredGiftPurchases, iphones, consoles, products]);
+  }, [filteredRows, filteredAccessorySales, filteredGiftDispatches, filteredGiftPurchases]);
 
   // Current month goal metrics (always computed against current calendar month)
   const currentMonthMetrics = useMemo(() => {
@@ -402,7 +433,73 @@ export default function ProfitManagement() {
     };
   }, [enrichedSales, accessorySales, monthlyGoal]);
 
-  // 6-month revenue, cost and profit evolution
+  // Comprehensive monthly receivables and profit breakdown based on installment schedules & accessory sales
+  const monthlyReceivablesBreakdown = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; grossReceivable: number; profitReceivable: number; realizedProfit: number; saleCount: number }>();
+
+    // Helper to get or init month bucket
+    const getBucket = (dateObj: Date) => {
+      const year = dateObj.getFullYear();
+      const month = dateObj.getMonth();
+      const key = `${year}-${String(month + 1).padStart(2, '0')}`;
+      const label = safeFormatDate(dateObj, 'MMMM yyyy', { locale: ptBR });
+      // Capitalize month
+      const capitalized = label.charAt(0).toUpperCase() + label.slice(1);
+      if (!map.has(key)) {
+        map.set(key, { key, label: capitalized, grossReceivable: 0, profitReceivable: 0, realizedProfit: 0, saleCount: 0 });
+      }
+      return map.get(key)!;
+    };
+
+    // 1. Iterate over all sales and distribute installments across their due dates
+    for (const r of enrichedSales) {
+      if (!r.sale) continue;
+      const sellPriceCents = toCents(r.sellPrice);
+      const profitCents = toCents(r.profit);
+      if (sellPriceCents <= 0) continue;
+
+      const installments = r.installments;
+      const calculatedInsts = getCalculatedInstallments(r.sale);
+
+      if (installments > 1 && calculatedInsts.length > 1) {
+        // Spread only unpaid installments across their respective month
+        for (const inst of calculatedInsts) {
+          const paidCents = toCents(inst.paidAmount);
+          const expectedCents = toCents(inst.expectedAmount);
+          const isPaid = inst.status === 'fully_paid' || paidCents >= expectedCents;
+          if (isPaid) continue; // Skip already paid installments
+
+          const due = typeof inst.dueDate === 'string' ? parseLocalDate(inst.dueDate) : (inst.dueDate instanceof Date ? inst.dueDate : parseLocalDate(String(inst.dueDate)));
+          if (isNaN(due.getTime())) continue;
+          const bucket = getBucket(due);
+          const remainingInstCents = Math.max(0, expectedCents - paidCents);
+
+          // Proportional profit for remaining unpaid amount of this installment
+          const instProfitCents = Math.round((profitCents * remainingInstCents) / sellPriceCents);
+
+          bucket.grossReceivable += fromCents(remainingInstCents);
+          bucket.profitReceivable += fromCents(instProfitCents);
+          bucket.saleCount += 1;
+        }
+      }
+    }
+
+    // 2. Include accessory sales in their sale month
+    for (const acc of accessorySales || []) {
+      const d = parseLocalDate(acc.sale_date || acc.created_at);
+      if (isNaN(d.getTime())) continue;
+      const bucket = getBucket(d);
+      const accProfit = Number(acc.total_profit) || 0;
+      const accTotal = Number(acc.total_price) || 0;
+      bucket.grossReceivable += accTotal;
+      bucket.profitReceivable += accProfit;
+      bucket.realizedProfit += accProfit;
+    }
+
+    return Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
+  }, [enrichedSales, accessorySales]);
+
+  // 6-month revenue, cost and profit evolution (single O(N) bucket pass)
   const monthlyEvolution = useMemo(() => {
     const now = new Date();
     const months = eachMonthOfInterval({
@@ -410,34 +507,47 @@ export default function ProfitManagement() {
       end: startOfMonth(now),
     });
 
-    return months.map((month) => {
-      const mStart = startOfMonth(month);
-      const mEnd = endOfMonth(month);
-
-      const monthRows = enrichedSales.filter((r) => {
-        if (categoryFilter !== 'all' && r.category !== categoryFilter) return false;
-        return r.saleDate >= mStart && r.saleDate <= mEnd;
+    const buckets = new Map<string, { name: string; revenue: number; cost: number; profit: number }>();
+    const orderedKeys: string[] = [];
+    for (const m of months) {
+      const key = `${m.getFullYear()}-${m.getMonth()}`;
+      orderedKeys.push(key);
+      buckets.set(key, {
+        name: safeFormatDate(m, 'MMM/yy', { locale: ptBR }),
+        revenue: 0,
+        cost: 0,
+        profit: 0,
       });
+    }
 
-      const revenue = monthRows.reduce((s, r) => s + r.sellPrice, 0);
-      const cost = monthRows.reduce((s, r) => s + r.buyPrice, 0);
-      const profit = monthRows.reduce((s, r) => s + r.profit, 0);
+    for (const r of enrichedSales) {
+      if (categoryFilter !== 'all' && r.category !== categoryFilter) continue;
+      const d = r.saleDate;
+      const b = buckets.get(`${d.getFullYear()}-${d.getMonth()}`);
+      if (b) {
+        b.revenue += r.sellPrice;
+        b.cost += r.buyPrice;
+        b.profit += r.profit;
+      }
+    }
 
-      const accProfit =
-        categoryFilter === 'all'
-          ? (accessorySales || [])
-              .filter((a) => {
-                const d = parseLocalDate(a.sale_date || a.created_at);
-                return d >= mStart && d <= mEnd;
-              })
-              .reduce((s, a) => s + (Number(a.total_profit) || 0), 0)
-          : 0;
+    if (categoryFilter === 'all') {
+      for (const a of accessorySales || []) {
+        const d = parseLocalDate(a.sale_date || a.created_at);
+        const b = buckets.get(`${d.getFullYear()}-${d.getMonth()}`);
+        if (b) {
+          b.profit += Number(a.total_profit) || 0;
+        }
+      }
+    }
 
+    return orderedKeys.map((k) => {
+      const b = buckets.get(k)!;
       return {
-        name: safeFormatDate(month, 'MMM/yy', { locale: ptBR }),
-        Faturamento: Number(revenue.toFixed(2)),
-        Custo: Number(cost.toFixed(2)),
-        Lucro: Number((profit + accProfit).toFixed(2)),
+        name: b.name,
+        Faturamento: Number(b.revenue.toFixed(2)),
+        Custo: Number(b.cost.toFixed(2)),
+        Lucro: Number(b.profit.toFixed(2)),
       };
     });
   }, [enrichedSales, accessorySales, categoryFilter]);
@@ -605,7 +715,15 @@ export default function ProfitManagement() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setIsMonthlyModalOpen(true)}
+            className="px-3.5 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Calendar className="h-3.5 w-3.5" />
+            Recebíveis por Mês
+          </button>
           <button
             type="button"
             onClick={handleExportCSV}
@@ -1173,6 +1291,93 @@ export default function ProfitManagement() {
           </>
         )}
       </Card>
+
+      {/* Monthly Receivables & Profit Modal */}
+      {isMonthlyModalOpen &&
+        (typeof document !== 'undefined' ? (
+          createPortal(
+            <div className="fixed inset-0 z-[220] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+              <div className="bg-card text-foreground border border-border rounded-2xl w-full max-w-2xl max-h-[85dvh] flex flex-col overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+                {/* Header */}
+                <div className="px-4 py-3.5 bg-slate-900 text-white border-b border-white/10 flex items-center justify-between shrink-0">
+                  <div className="flex items-center gap-2.5">
+                    <div className="p-2 rounded-lg bg-emerald-500/20 text-emerald-400">
+                      <Calendar className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-bold tracking-tight">Recebíveis &amp; Lucros por Mês</h3>
+                      <p className="text-xs text-slate-300">
+                        Projeção mês a mês de faturamento e lucro com base nas parcelas e vendas cadastradas
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsMonthlyModalOpen(false)}
+                    className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+
+                {/* Body Table List */}
+                <div className="p-3 sm:p-4 overflow-y-auto flex-1 min-h-0 custom-scrollbar space-y-3">
+                  {monthlyReceivablesBreakdown.length === 0 ? (
+                    <div className="text-center py-12 text-muted-foreground text-xs">
+                      Nenhuma venda ou parcela encontrada para exibir na projeção mensal.
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-border overflow-x-auto custom-scrollbar">
+                      <table className="w-full min-w-[440px] text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-muted/60 border-b border-border text-muted-foreground uppercase text-[10px] tracking-wider">
+                            <th className="px-3 py-2.5 font-bold">Mês / Período</th>
+                            <th className="px-2.5 py-2.5 font-bold text-center">Parcelas a Receber</th>
+                            <th className="px-3 py-2.5 font-bold text-right">Valor Bruto a Receber</th>
+                            <th className="px-3 py-2.5 font-bold text-right">Lucro a Receber</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border">
+                          {monthlyReceivablesBreakdown.map((row) => (
+                            <tr key={row.key} className="hover:bg-muted/30 transition">
+                              <td className="px-3 py-2.5 font-bold text-foreground whitespace-nowrap">
+                                {row.label}
+                              </td>
+                              <td className="px-2.5 py-2.5 text-center text-muted-foreground tabular-nums whitespace-nowrap">
+                                {row.saleCount}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-medium text-foreground tabular-nums whitespace-nowrap">
+                                {formatBRL(row.grossReceivable)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-bold text-emerald-600 dark:text-emerald-400 tabular-nums whitespace-nowrap">
+                                {formatBRL(row.profitReceivable)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Footer */}
+                <div className="p-3.5 bg-muted/40 border-t border-border flex items-center justify-between shrink-0">
+                  <span className="text-xs text-muted-foreground">
+                    Total de {monthlyReceivablesBreakdown.length} mês(es) mapeado(s).
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsMonthlyModalOpen(false)}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition cursor-pointer"
+                  >
+                    Fechar
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body
+          )
+        ) : null)}
     </div>
   );
 }

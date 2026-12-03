@@ -208,6 +208,119 @@ function parseJsonSafe<T = any>(raw: string | null | undefined, fallback: T): T 
   }
 }
 
+function parseTimestampMs(val: unknown): number {
+  if (!val) return 0;
+  const t = new Date(String(val)).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+function parseCustomPaymentsObj(raw: unknown): Record<string, number> {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, any>)) {
+      const n = Number(v);
+      if (Number.isFinite(n)) out[k] = n;
+    }
+    return out;
+  }
+  if (typeof raw === 'string') {
+    const parsed = parseJsonSafe<Record<string, any>>(raw, {});
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed || {})) {
+      const n = Number(v);
+      if (Number.isFinite(n)) out[k] = n;
+    }
+    return out;
+  }
+  return {};
+}
+
+function mergeCustomPaymentObjects(
+  exCust: Record<string, number>,
+  inCust: Record<string, number>,
+  exTime: number,
+  inTime: number
+): Record<string, number> {
+  const keys = new Set([...Object.keys(exCust), ...Object.keys(inCust)]);
+  const merged: Record<string, number> = {};
+  const isIncomingNewer = inTime > exTime + 500;
+  const isExistingNewer = exTime > inTime + 500;
+
+  for (const key of keys) {
+    const hasIn = Object.prototype.hasOwnProperty.call(inCust, key);
+    const hasEx = Object.prototype.hasOwnProperty.call(exCust, key);
+    const inVal = Number(inCust[key] || 0);
+    const exVal = Number(exCust[key] || 0);
+
+    if (isIncomingNewer) {
+      merged[key] = hasIn ? inVal : exVal;
+    } else if (isExistingNewer) {
+      merged[key] = hasEx ? exVal : inVal;
+    } else {
+      // Same timestamp window: prefer non-zero payment to avoid concurrent data loss
+      if (hasIn && inVal > 0) merged[key] = inVal;
+      else if (hasEx && exVal > 0) merged[key] = exVal;
+      else merged[key] = hasIn ? inVal : exVal;
+    }
+  }
+  return merged;
+}
+
+function mergeSalesRecord(existingItem: any, item: any, now: string): any {
+  const exTime = parseTimestampMs(existingItem.updated_at || existingItem.created_at);
+  const inTime = parseTimestampMs(item.updated_at || item.created_at);
+  const isIncomingNewer = inTime > exTime + 500;
+  const isExistingNewer = exTime > inTime + 500;
+
+  const merged = inTime >= exTime ? { ...existingItem, ...item } : { ...item, ...existingItem };
+
+  const exPaid = Number(existingItem.installments_paid) || 0;
+  const inPaid = Number(item.installments_paid) || 0;
+  if (isIncomingNewer && item.installments_paid !== undefined) {
+    merged.installments_paid = inPaid;
+  } else if (isExistingNewer && existingItem.installments_paid !== undefined) {
+    merged.installments_paid = exPaid;
+  } else {
+    merged.installments_paid = Math.max(exPaid, inPaid);
+  }
+
+  const exCust = parseCustomPaymentsObj(existingItem.custom_payments);
+  const inCust = parseCustomPaymentsObj(item.custom_payments);
+  const mergedCust = mergeCustomPaymentObjects(exCust, inCust, exTime, inTime);
+  if (Object.keys(mergedCust).length > 0 || item.custom_payments !== undefined || existingItem.custom_payments !== undefined) {
+    merged.custom_payments = JSON.stringify(mergedCust);
+  }
+
+  if (existingItem.signature_data && !item.signature_data) {
+    merged.signature_data = existingItem.signature_data;
+    merged.signed_at = existingItem.signed_at;
+    merged.signed_ip = existingItem.signed_ip;
+  }
+
+  if (existingItem.iphone_id && !merged.iphone_id) merged.iphone_id = existingItem.iphone_id;
+  if (existingItem.console_id && !merged.console_id) merged.console_id = existingItem.console_id;
+  if (existingItem.buy_price && !merged.buy_price) merged.buy_price = existingItem.buy_price;
+  if (!merged.first_installment_date && existingItem.first_installment_date) {
+    merged.first_installment_date = existingItem.first_installment_date;
+  }
+
+  const exFreq = String(existingItem.installment_frequency || '').trim();
+  const inFreq = String(item.installment_frequency || '').trim();
+  if ((exFreq === 'Semanal' || exFreq === 'Quinzenal') && (!inFreq || (inFreq === 'Mensal' && !isIncomingNewer))) {
+    merged.installment_frequency = exFreq;
+  }
+
+  const exInst = Math.round(Number(existingItem.installments || 0));
+  const inInst = Math.round(Number(item.installments || 0));
+  if (exInst > 1 && inInst <= 1 && !isIncomingNewer) {
+    merged.installments = exInst;
+  }
+
+  merged.updated_at = (inTime >= exTime ? item.updated_at : existingItem.updated_at) || now;
+  return merged;
+}
+
 function sanitizeSafeImageDataUrl(val: unknown): string {
   if (typeof val !== 'string') return '';
   const trimmed = val.trim();
@@ -633,6 +746,22 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         }
       }
 
+      const mergedSalesMap = new Map<string, any>();
+      const existingSalesTimeMap = new Map<string, number>();
+      const incomingSalesTimeMap = new Map<string, number>();
+      for (const exSale of current.sales || []) {
+        if (exSale?.id) {
+          existingSalesTimeMap.set(exSale.id, parseTimestampMs(exSale.updated_at || exSale.created_at));
+        }
+      }
+      if (Array.isArray(incoming.sales)) {
+        for (const inSale of incoming.sales) {
+          if (inSale?.id) {
+            incomingSalesTimeMap.set(inSale.id, parseTimestampMs(inSale.updated_at || inSale.created_at));
+          }
+        }
+      }
+
       for (const table of ALL_CLOUD_TABLES) {
         const deletedSet = new Set<string>(current.deleted_ids[table] || []);
         if (Array.isArray(incoming[table])) {
@@ -646,23 +775,20 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             const existingItem = existingMap.get(item.id);
             let merged: any;
             if (!existingItem) {
-              merged = item;
+              merged = { ...item, updated_at: item.updated_at || item.created_at || now };
+            } else if (table === 'sales') {
+              merged = mergeSalesRecord(existingItem, item, now);
             } else {
-              const exTime = new Date(existingItem.updated_at || existingItem.created_at || 0).getTime();
-              const inTime = new Date(item.updated_at || item.created_at || 0).getTime();
+              const exTime = parseTimestampMs(existingItem.updated_at || existingItem.created_at);
+              const inTime = parseTimestampMs(item.updated_at || item.created_at);
               merged = inTime >= exTime ? { ...existingItem, ...item } : { ...item, ...existingItem };
-
-              if (table === 'sales') {
-                const exPaid = Number(existingItem.installments_paid) || 0;
-                const inPaid = Number(item.installments_paid) || 0;
-                if (inTime < exTime && exPaid > inPaid) {
-                  merged.installments_paid = exPaid;
-                  merged.custom_payments = existingItem.custom_payments || merged.custom_payments;
-                }
-              }
+              merged.updated_at = (inTime >= exTime ? item.updated_at : existingItem.updated_at) || now;
             }
 
             existingMap.set(item.id, merged);
+            if (table === 'sales') {
+              mergedSalesMap.set(item.id, merged);
+            }
             batchStmts.push(
               db
                 .prepare(
@@ -676,8 +802,26 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         }
       }
 
+      const mergedPayments: Record<string, string> = { ...(current.custom_payments || {}) };
       if (incoming.custom_payments && typeof incoming.custom_payments === 'object') {
-        const mergedPayments = { ...(current.custom_payments || {}), ...incoming.custom_payments };
+        for (const [saleId, rawVal] of Object.entries(incoming.custom_payments)) {
+          if (typeof rawVal !== 'string' || !rawVal.trim()) continue;
+          const exTime = existingSalesTimeMap.get(saleId) || 0;
+          const inTime = incomingSalesTimeMap.get(saleId) || exTime;
+          const curObj = parseCustomPaymentsObj(mergedPayments[saleId]);
+          const inObj = parseCustomPaymentsObj(rawVal);
+          const nextObj = mergeCustomPaymentObjects(curObj, inObj, exTime, inTime);
+          mergedPayments[saleId] = JSON.stringify(nextObj);
+        }
+      }
+      // Keep __custom_payments__ aligned with any newer merged sales record
+      for (const [saleId, mergedSale] of mergedSalesMap.entries()) {
+        if (mergedSale.custom_payments !== undefined) {
+          const obj = parseCustomPaymentsObj(mergedSale.custom_payments);
+          mergedPayments[saleId] = JSON.stringify(obj);
+        }
+      }
+      if (Object.keys(mergedPayments).length > 0 || (incoming.custom_payments && typeof incoming.custom_payments === 'object')) {
         batchStmts.push(
           db
             .prepare(
@@ -734,16 +878,41 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           .prepare(`SELECT data FROM cloud_records WHERE table_name = ? AND id = ? AND deleted = 0`)
           .bind(table, String(item.id))
           .first<{ data: string }>();
-        const existingObj = existingRow ? parseJsonSafe(existingRow.data, {}) : {};
-        const merged = { ...existingObj, ...item, updated_at: item.updated_at || now };
+        const existingObj = existingRow ? parseJsonSafe<any>(existingRow.data, null) : null;
+        let merged: any;
+        if (!existingObj) {
+          merged = { ...item, updated_at: item.updated_at || now };
+        } else if (table === 'sales') {
+          merged = mergeSalesRecord(existingObj, { ...item, updated_at: item.updated_at || now }, now);
+        } else {
+          const exTime = parseTimestampMs(existingObj.updated_at || existingObj.created_at);
+          const inTime = parseTimestampMs(item.updated_at || now);
+          merged = inTime >= exTime ? { ...existingObj, ...item } : { ...item, ...existingObj };
+          merged.updated_at = (inTime >= exTime ? (item.updated_at || now) : existingObj.updated_at) || now;
+        }
         await db
           .prepare(
             `INSERT INTO cloud_records (table_name, id, user_id, data, updated_at, deleted)
              VALUES (?, ?, ?, ?, ?, 0)
              ON CONFLICT(table_name, id) DO UPDATE SET user_id = excluded.user_id, data = excluded.data, updated_at = excluded.updated_at, deleted = 0`
           )
-          .bind(table, String(item.id), String(merged.user_id || ''), JSON.stringify(merged), merged.updated_at)
+          .bind(table, String(item.id), String(merged.user_id || ''), JSON.stringify(merged), String(merged.updated_at || now))
           .run();
+
+        if (table === 'sales' && merged.custom_payments !== undefined) {
+          const settingsRow = await db
+            .prepare(`SELECT value FROM store_settings WHERE key = '__custom_payments__'`)
+            .first<{ value: string }>();
+          const currentMap = parseJsonSafe<Record<string, string>>(settingsRow?.value, {});
+          currentMap[String(item.id)] = JSON.stringify(parseCustomPaymentsObj(merged.custom_payments));
+          await db
+            .prepare(
+              `INSERT INTO store_settings (key, value, updated_at) VALUES ('__custom_payments__', ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+            )
+            .bind(JSON.stringify(currentMap), now)
+            .run();
+        }
         return jsonResponse(request, { success: true, data: merged });
       }
 
@@ -753,16 +922,36 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           .prepare(`SELECT data FROM cloud_records WHERE table_name = ? AND id = ? AND deleted = 0`)
           .bind(table, itemId)
           .first<{ data: string }>();
-        const existingObj = existingRow ? parseJsonSafe(existingRow.data, {}) : {};
-        const merged = { ...existingObj, ...patch, id: itemId, updated_at: now };
+        const existingObj = existingRow ? parseJsonSafe<any>(existingRow.data, null) : null;
+        const stampedPatch = { ...patch, id: itemId, updated_at: patch.updated_at || now };
+        const merged = !existingObj
+          ? stampedPatch
+          : table === 'sales'
+          ? mergeSalesRecord(existingObj, stampedPatch, now)
+          : { ...existingObj, ...stampedPatch, updated_at: stampedPatch.updated_at };
         await db
           .prepare(
             `INSERT INTO cloud_records (table_name, id, user_id, data, updated_at, deleted)
              VALUES (?, ?, ?, ?, ?, 0)
              ON CONFLICT(table_name, id) DO UPDATE SET user_id = excluded.user_id, data = excluded.data, updated_at = excluded.updated_at, deleted = 0`
           )
-          .bind(table, itemId, String(merged.user_id || ''), JSON.stringify(merged), now)
+          .bind(table, itemId, String(merged.user_id || ''), JSON.stringify(merged), String(merged.updated_at || now))
           .run();
+
+        if (table === 'sales' && merged.custom_payments !== undefined) {
+          const settingsRow = await db
+            .prepare(`SELECT value FROM store_settings WHERE key = '__custom_payments__'`)
+            .first<{ value: string }>();
+          const currentMap = parseJsonSafe<Record<string, string>>(settingsRow?.value, {});
+          currentMap[itemId] = JSON.stringify(parseCustomPaymentsObj(merged.custom_payments));
+          await db
+            .prepare(
+              `INSERT INTO store_settings (key, value, updated_at) VALUES ('__custom_payments__', ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+            )
+            .bind(JSON.stringify(currentMap), now)
+            .run();
+        }
         return jsonResponse(request, { success: true, data: merged });
       }
 

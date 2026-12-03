@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, Suspense, lazy } from 'react';
 import { copyToClipboard } from '../utils/url';
 import { supabase } from '../lib/supabase';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -16,10 +16,11 @@ import { distributeCents, fromCents, getDefaultFirstInstallmentDate, getInstallm
 import { broadcastLocalChange } from '../services/realtime';
 import { Link } from 'react-router-dom';
 import ConfirmationModal from '../components/ui/ConfirmationModal';
-import WhatsAppStatusModal from '../components/WhatsAppStatusModal';
-import QuitacaoModal from '../components/QuitacaoModal';
-import BillingChargeModal from '../components/BillingChargeModal';
 import { WhatsAppStatusType } from '../lib/whatsappUtils';
+
+const WhatsAppStatusModal = lazy(() => import('../components/WhatsAppStatusModal'));
+const QuitacaoModal = lazy(() => import('../components/QuitacaoModal'));
+const BillingChargeModal = lazy(() => import('../components/BillingChargeModal'));
 import { Console, InstallmentBillingCalculation, PromissoryMode } from '../types';
 import {
   calculateInstallmentCharge,
@@ -95,14 +96,7 @@ export default function Sales() {
   const { data: sales = [], isLoading, refetch: refetchSales } = useQuery({
     queryKey: ['sales'],
     queryFn: () => db.sales.list(),
-    // Polling for signatures: check every 10 seconds if there are pending signatures
-    refetchInterval: (query) => {
-      const salesData = query.state.data as any[];
-      if (salesData && salesData.some(s => !s.signature_data && !s.signed_at)) {
-        return 10000;
-      }
-      return 30000; // Always poll at least every 30s
-    }
+    staleTime: 1000 * 60 * 2,
   });
 
   const handleSyncSignatures = async () => {
@@ -206,22 +200,22 @@ export default function Sales() {
       const names = items.map((it: any) => {
         if (it.name) return it.name;
         if (it.type === 'iphone') {
-          const found = iphonesList.find(i => i.id === it.id);
+          const found = iphonesById.get(it.id) || iphonesList.find(i => i.id === it.id);
           if (found) return `${found.model} ${found.storage || ''} (${found.color || ''})`.trim();
           return it.model || 'iPhone';
         }
         if (it.type === 'console') {
-          const found = consolesList.find(c => c.id === it.id);
+          const found = consolesById.get(it.id) || consolesList.find(c => c.id === it.id);
           if (found) return `${found.model} - ${found.version || ''}`.trim();
           return it.model || 'Console/Game';
         }
         if (it.type === 'product') {
-          const found = productsList.find(p => p.id === it.id);
+          const found = productsById.get(it.id) || productsList.find(p => p.id === it.id);
           if (found) return found.name;
           return it.name || it.model || 'Produto';
         }
         if (it.type === 'gift' || it.type === 'accessory') {
-          const found = giftsList.find(g => g.id === it.id);
+          const found = giftsById.get(it.id) || giftsList.find(g => g.id === it.id);
           if (found) return `[Mimo] ${found.name}`;
           return it.name || 'Mimo/Acessório';
         }
@@ -236,14 +230,14 @@ export default function Sales() {
 
     // Direct foreign keys
     if (sale.iphone_id) {
-      const found = iphonesList.find(i => i.id === sale.iphone_id);
+      const found = iphonesById.get(sale.iphone_id) || iphonesList.find(i => i.id === sale.iphone_id);
       if (found) {
         return { title: `${found.model} ${found.storage || ''} (${found.color || ''})`.trim(), count: 1, itemsList: [`${found.model} ${found.storage || ''}`] };
       }
     }
 
     if (sale.console_id) {
-      const found = consolesList.find(c => c.id === sale.console_id);
+      const found = consolesById.get(sale.console_id) || consolesList.find(c => c.id === sale.console_id);
       if (found) {
         const cat = found.category === 'tv' ? '[TV] ' : (found.category === 'rice_cooker' ? '[Panela] ' : (found.category === 'outro' ? '[Eletro] ' : ''));
         return { title: `${cat}${found.model} - ${found.version || ''}`.trim(), count: 1, itemsList: [`${found.model} - ${found.version}`] };
@@ -251,7 +245,7 @@ export default function Sales() {
     }
 
     if (sale.product_id) {
-      const found = productsList.find(p => p.id === sale.product_id);
+      const found = productsById.get(sale.product_id) || productsList.find(p => p.id === sale.product_id);
       if (found) {
         return { title: found.name, count: 1, itemsList: [found.name] };
       }
@@ -816,9 +810,9 @@ export default function Sales() {
       address: finalClientAddress
     } : null);
 
-    // Update client data in background if changed
+    // Update client data if changed and sync across all devices
     if (targetClientId && !isCreatingNewClient) {
-      db.clients.update(targetClientId, {
+      await db.clients.update(targetClientId, {
         name: finalClientName,
         phone: finalClientPhone,
         cpf: finalClientCpf,
@@ -899,6 +893,7 @@ export default function Sales() {
   const iphonesById = useMemo(() => new Map((iphones || []).map(i => [i.id, i])), [iphones]);
   const consolesById = useMemo(() => new Map((consoles || []).map(c => [c.id, c])), [consoles]);
   const productsById = useMemo(() => new Map((products || []).map(p => [p.id, p])), [products]);
+  const giftsById = useMemo(() => new Map((gifts || []).map(g => [g.id, g])), [gifts]);
   const clientsById = useMemo(() => new Map((clients || []).map(c => [c.id, c])), [clients]);
 
   const cartIdSet = useMemo(() => new Set(cartItems.map(ci => ci.id)), [cartItems]);
@@ -969,6 +964,116 @@ export default function Sales() {
     () => filteredSales.slice(0, visibleSalesLimit),
     [filteredSales, visibleSalesLimit]
   );
+
+  const visibleSaleRows = useMemo(() => {
+    return visibleSales.map((sale) => {
+      const client = getSaleClient(sale, clients);
+      const iphone = (sale.iphone_id ? iphonesById.get(sale.iphone_id) : undefined) || (
+        (sale.id === '7ab8846f-1d26-4591-908c-b8fa6742edfb' || (client?.name || sale.client_name || '').toLowerCase().includes('paula'))
+          ? (iphonesById.get('089025de-e939-432c-8204-29f95ed02821') || iphones.find(i => i.model?.toLowerCase().includes('poco x6')))
+          : (
+            (sale.id === 'd9d66639-2db6-4991-9074-39d019d80097' || ((client?.name || sale.client_name || '').toLowerCase().includes('yuri') && Number(sale.sell_price) === 1950))
+              ? (iphonesById.get('6a34a484-559e-47ea-b9b7-bf3d5819f81b') || iphones.find(i => i.model?.toLowerCase().includes('moto g86')))
+              : undefined
+          )
+      );
+      const consoleObj = sale.console_id ? consolesById.get(sale.console_id) : undefined;
+      const profit = db.getProfit(sale, iphones, consoles, products);
+      const remaining = sale.sell_price - (sale.down_payment || 0);
+
+      const instCountNum = Number(sale.installments) || 1;
+      const isInstallmentSale = instCountNum > 1;
+      const freqLabel = normalizeFrequency(sale.installment_frequency);
+      let customPayments: Record<number, number> = {};
+      let hasCustomPayments = false;
+
+      if (sale.custom_payments) {
+        try {
+          customPayments = (typeof sale.custom_payments === 'string'
+            ? JSON.parse(sale.custom_payments)
+            : sale.custom_payments) as Record<number, number>;
+          hasCustomPayments = Object.keys(customPayments).length > 0;
+        } catch (e) {
+          window.console.error(e);
+        }
+      }
+
+      if (!hasCustomPayments) {
+        const cachedStored = getCachedLocalJson<Record<number, number> | null>(`inst_payments_${sale.id}`, null);
+        if (cachedStored && typeof cachedStored === 'object') {
+          customPayments = cachedStored;
+          hasCustomPayments = true;
+        }
+      }
+
+      if (!hasCustomPayments && isInstallmentSale) {
+        const totalAmountCents = Math.max(0, toCents(sale.sell_price) - toCents(sale.down_payment || 0));
+        const totalInst = Math.max(1, instCountNum);
+        const distCents = distributeCents(totalAmountCents, totalInst);
+        for (let i = 1; i <= totalInst; i++) {
+          customPayments[i] = i <= (sale.installments_paid || 0) ? fromCents(distCents[i - 1]) : 0;
+        }
+      }
+
+      const calculatedList = isInstallmentSale ? getCalculatedInstallments(sale, customPayments) : [];
+      const nextPending = isInstallmentSale ? calculatedList.find(inst => inst.status === 'pending') : null;
+      const isFullySettled = isInstallmentSale ? !nextPending : false;
+
+      const totalInstsCount = isInstallmentSale ? (hasCustomPayments ? calculatedList.length : instCountNum) : 1;
+      const paidInstsCount = isInstallmentSale
+        ? (hasCustomPayments ? calculatedList.filter(inst => inst.status === 'fully_paid').length : (sale.installments_paid || 0))
+        : 0;
+
+      const totalFinancedCents = Math.max(0, toCents(sale.sell_price) - toCents(sale.down_payment || 0));
+      const totalFinancedAmount = fromCents(totalFinancedCents);
+      const installmentPlanSummary = isInstallmentSale && totalInstsCount > 0
+        ? getInstallmentScheduleSummary(totalFinancedAmount, totalInstsCount)
+        : null;
+
+      const remainingAmount = isInstallmentSale
+        ? fromCents(
+            calculatedList
+              .filter(inst => inst.status === 'pending')
+              .reduce((sumC, inst) => sumC + toCents(inst.expectedAmount), 0)
+          )
+        : 0;
+
+      const displayItem = getSaleProductDisplayName(sale, iphones, consoles, products, gifts);
+      const saleItemName = displayItem.title;
+      const hasSig = Boolean(sale.signature_data || sale.signed_at);
+      const isModifiedAfterSig =
+        hasSig &&
+        sale.formalization_snapshot &&
+        checkFormalizationIntegrity(
+          sale,
+          buildPromissoryBundle({ sale, client }),
+          sale.formalization_snapshot,
+          hasSig
+        ).status === 'modified_after_signature';
+
+      return {
+        sale,
+        client,
+        iphone,
+        consoleObj,
+        profit,
+        remaining,
+        instCountNum,
+        isInstallmentSale,
+        freqLabel,
+        nextPending,
+        isFullySettled,
+        totalInstsCount,
+        paidInstsCount,
+        installmentPlanSummary,
+        remainingAmount,
+        displayItem,
+        saleItemName,
+        hasSig,
+        isModifiedAfterSig,
+      };
+    });
+  }, [visibleSales, clients, iphones, consoles, products, gifts, iphonesById, consolesById, productsById, giftsById]);
 
   if (isLoading) return <div>Carregando...</div>;
 
@@ -1776,81 +1881,28 @@ export default function Sales() {
               </tr>
             </thead>
             <tbody className="divide-y">
-              {visibleSales.map((sale) => {
-                const client = getSaleClient(sale, clients);
-                const iphone = (sale.iphone_id ? iphonesById.get(sale.iphone_id) : undefined) || (
-                  (sale.id === '7ab8846f-1d26-4591-908c-b8fa6742edfb' || (client?.name || sale.client_name || '').toLowerCase().includes('paula'))
-                    ? (iphonesById.get('089025de-e939-432c-8204-29f95ed02821') || iphones.find(i => i.model?.toLowerCase().includes('poco x6')))
-                    : (
-                      (sale.id === 'd9d66639-2db6-4991-9074-39d019d80097' || ((client?.name || sale.client_name || '').toLowerCase().includes('yuri') && Number(sale.sell_price) === 1950))
-                        ? (iphonesById.get('6a34a484-559e-47ea-b9b7-bf3d5819f81b') || iphones.find(i => i.model?.toLowerCase().includes('moto g86')))
-                        : undefined
-                    )
-                );
-                const consoleObj = sale.console_id ? consolesById.get(sale.console_id) : undefined;
-                const profit = db.getProfit(sale, iphones, consoles, products);
-                const remaining = sale.sell_price - (sale.down_payment || 0);
-
-                // Installments and Payments calculation
-                const instCountNum = Number(sale.installments) || 1;
-                const isInstallmentSale = instCountNum > 1;
-                const freqLabel = normalizeFrequency(sale.installment_frequency);
-                let customPayments: Record<number, number> = {};
-                let hasCustomPayments = false;
-                
-                if (sale.custom_payments) {
-                  try {
-                    customPayments = (typeof sale.custom_payments === 'string' 
-                      ? JSON.parse(sale.custom_payments) 
-                      : sale.custom_payments) as Record<number, number>;
-                    hasCustomPayments = Object.keys(customPayments).length > 0;
-                  } catch (e) {
-                    window.console.error(e);
-                  }
-                }
-                
-                if (!hasCustomPayments) {
-                  const cachedStored = getCachedLocalJson<Record<number, number> | null>(`inst_payments_${sale.id}`, null);
-                  if (cachedStored && typeof cachedStored === 'object') {
-                    customPayments = cachedStored;
-                    hasCustomPayments = true;
-                  }
-                }
-                
-                if (!hasCustomPayments && isInstallmentSale) {
-                  const totalAmountCents = Math.max(0, toCents(sale.sell_price) - toCents(sale.down_payment || 0));
-                  const totalInst = Math.max(1, instCountNum);
-                  const distCents = distributeCents(totalAmountCents, totalInst);
-                  for (let i = 1; i <= totalInst; i++) {
-                    customPayments[i] = i <= (sale.installments_paid || 0) ? fromCents(distCents[i - 1]) : 0;
-                  }
-                }
-
-                const calculatedList = isInstallmentSale ? getCalculatedInstallments(sale, customPayments) : [];
-                const nextPending = isInstallmentSale ? calculatedList.find(inst => inst.status === 'pending') : null;
-                const isFullySettled = isInstallmentSale ? !nextPending : false;
-
-                const totalInstsCount = isInstallmentSale ? (hasCustomPayments ? calculatedList.length : instCountNum) : 1;
-                const paidInstsCount = isInstallmentSale 
-                  ? (hasCustomPayments ? calculatedList.filter(inst => inst.status === 'fully_paid').length : (sale.installments_paid || 0))
-                  : 0;
-
-                const totalFinancedCents = Math.max(0, toCents(sale.sell_price) - toCents(sale.down_payment || 0));
-                const totalFinancedAmount = fromCents(totalFinancedCents);
-                const installmentPlanSummary = isInstallmentSale && totalInstsCount > 0
-                  ? getInstallmentScheduleSummary(totalFinancedAmount, totalInstsCount)
-                  : null;
-
-                const remainingAmount = isInstallmentSale
-                  ? fromCents(
-                      calculatedList
-                        .filter(inst => inst.status === 'pending')
-                        .reduce((sumC, inst) => sumC + toCents(inst.expectedAmount), 0)
-                    )
-                  : 0;
-
-                const displayItem = getSaleProductDisplayName(sale, iphones, consoles, products, gifts);
-                const saleItemName = displayItem.title;
+              {visibleSaleRows.map((row) => {
+                const {
+                  sale,
+                  client,
+                  iphone,
+                  consoleObj,
+                  profit,
+                  remaining,
+                  instCountNum,
+                  isInstallmentSale,
+                  freqLabel,
+                  nextPending,
+                  isFullySettled,
+                  totalInstsCount,
+                  paidInstsCount,
+                  installmentPlanSummary,
+                  remainingAmount,
+                  displayItem,
+                  saleItemName,
+                  hasSig,
+                  isModifiedAfterSig,
+                } = row;
 
                 return (
                   <tr key={sale.id} className="hover:bg-muted/50">
@@ -1978,33 +2030,15 @@ export default function Sales() {
                             <Plus className="h-3 w-3" /> + Add Cliente
                           </button>
                         )}
-                        {(() => {
-                          const hasSig = Boolean(sale.signature_data || sale.signed_at);
-                          const isModified =
-                            hasSig &&
-                            sale.formalization_snapshot &&
-                            checkFormalizationIntegrity(
-                              sale,
-                              buildPromissoryBundle({ sale, client }),
-                              sale.formalization_snapshot,
-                              hasSig
-                            ).status === 'modified_after_signature';
-                          if (isModified) {
-                            return (
-                              <span className="text-[10px] font-bold text-red-700 flex items-center gap-1 mt-1 bg-red-50 border border-red-200 w-fit px-1.5 py-0.5 rounded" title="Valores alterados após assinatura anterior">
-                                Requer Nova Assinatura
-                              </span>
-                            );
-                          }
-                          if (hasSig) {
-                            return (
-                              <span className="text-[10px] font-medium text-emerald-600 flex items-center gap-1 mt-1 bg-emerald-50 w-fit px-1.5 py-0.5 rounded">
-                                <CheckCircle2 className="h-3 w-3" /> Assinado
-                              </span>
-                            );
-                          }
-                          return null;
-                        })()}
+                        {isModifiedAfterSig ? (
+                          <span className="text-[10px] font-bold text-red-700 flex items-center gap-1 mt-1 bg-red-50 border border-red-200 w-fit px-1.5 py-0.5 rounded" title="Valores alterados após assinatura anterior">
+                            Requer Nova Assinatura
+                          </span>
+                        ) : hasSig ? (
+                          <span className="text-[10px] font-medium text-emerald-600 flex items-center gap-1 mt-1 bg-emerald-50 w-fit px-1.5 py-0.5 rounded">
+                            <CheckCircle2 className="h-3 w-3" /> Assinado
+                          </span>
+                        ) : null}
                         {!(sale.signature_data || sale.signed_at) && (
                           <div className="flex items-center gap-1 mt-1">
                             <span className="text-[10px] font-medium text-amber-600 flex items-center gap-1 bg-amber-50 w-fit px-1.5 py-0.5 rounded">
@@ -2026,18 +2060,11 @@ export default function Sales() {
                                   const sigIp = supaData?.signed_ip || supaData?.sale_data?.signatureInfo?.signed_ip;
 
                                   if (sigData || sigAt) {
-                                    try {
-                                      await supabase.from('sales').update({
-                                        signature_data: sigData,
-                                        signed_at: sigAt,
-                                        signed_ip: sigIp
-                                      }).eq('id', sale.id);
-                                    } catch (e) {}
-
-                                    // Update local cache
-                                    const localSales = JSON.parse(localStorage.getItem('db_fallback_sales') || '[]');
-                                    const updated = localSales.map((s: any) => s.id === sale.id ? { ...s, signature_data: sigData, signed_at: sigAt, signed_ip: sigIp } : s);
-                                    localStorage.setItem('db_fallback_sales', JSON.stringify(updated));
+                                    await db.sales.update(sale.id, {
+                                      signature_data: sigData,
+                                      signed_at: sigAt,
+                                      signed_ip: sigIp
+                                    });
                                     
                                     toast.success('Assinatura localizada e vinculada!', { id: toastId });
                                   } else {
@@ -2858,48 +2885,60 @@ export default function Sales() {
       })()}
 
       {/* MODAL DE NOTIFICAÇÃO WHATSAPP */}
-      <WhatsAppStatusModal
-        isOpen={statusModalOpen}
-        onClose={() => setStatusModalOpen(false)}
-        clientName={statusClientData?.name || ''}
-        clientPhone={statusClientData?.phone || ''}
-        itemName={statusClientData?.itemName || ''}
-        defaultStatusType={statusDefaultType}
-      />
+      {statusModalOpen && (
+        <Suspense fallback={null}>
+          <WhatsAppStatusModal
+            isOpen={statusModalOpen}
+            onClose={() => setStatusModalOpen(false)}
+            clientName={statusClientData?.name || ''}
+            clientPhone={statusClientData?.phone || ''}
+            itemName={statusClientData?.itemName || ''}
+            defaultStatusType={statusDefaultType}
+          />
+        </Suspense>
+      )}
 
       {/* MODAL DE QUITAÇÃO INTEGRAL */}
-      <QuitacaoModal
-        isOpen={quitacaoModalOpen}
-        onClose={() => {
-          setQuitacaoModalOpen(false);
-          setQuitacaoData(null);
-        }}
-        sale={quitacaoData?.sale}
-        client={quitacaoData?.client}
-        iphone={quitacaoData?.iphone}
-        consoleObj={quitacaoData?.consoleObj}
-        productName={quitacaoData?.productName}
-      />
+      {quitacaoModalOpen && (
+        <Suspense fallback={null}>
+          <QuitacaoModal
+            isOpen={quitacaoModalOpen}
+            onClose={() => {
+              setQuitacaoModalOpen(false);
+              setQuitacaoData(null);
+            }}
+            sale={quitacaoData?.sale}
+            client={quitacaoData?.client}
+            iphone={quitacaoData?.iphone}
+            consoleObj={quitacaoData?.consoleObj}
+            productName={quitacaoData?.productName}
+          />
+        </Suspense>
+      )}
 
       {/* MODAL DE COBRANÇA INTELIGENTE E JUROS DIÁRIOS WHATSAPP */}
-      <BillingChargeModal
-        isOpen={chargeModalOpen}
-        onClose={() => {
-          setChargeModalOpen(false);
-          setSelectedChargeCalc(null);
-        }}
-        calculation={selectedChargeCalc}
-        onPaymentConfirmed={() => {
-          if (selectedSaleForInstallments && selectedChargeCalc) {
-            const raw = localStorage.getItem(`inst_payments_${selectedSaleForInstallments.id}`);
-            if (raw) {
-              try {
-                setCustomInstallmentPayments(JSON.parse(raw));
-              } catch {}
-            }
-          }
-        }}
-      />
+      {chargeModalOpen && (
+        <Suspense fallback={null}>
+          <BillingChargeModal
+            isOpen={chargeModalOpen}
+            onClose={() => {
+              setChargeModalOpen(false);
+              setSelectedChargeCalc(null);
+            }}
+            calculation={selectedChargeCalc}
+            onPaymentConfirmed={() => {
+              if (selectedSaleForInstallments && selectedChargeCalc) {
+                const raw = localStorage.getItem(`inst_payments_${selectedSaleForInstallments.id}`);
+                if (raw) {
+                  try {
+                    setCustomInstallmentPayments(JSON.parse(raw));
+                  } catch {}
+                }
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* MODAL DE HISTÓRICO DE GARANTIA */}
       {isHistoryModalOpen && selectedSaleForHistory && (

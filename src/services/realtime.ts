@@ -7,8 +7,8 @@ let lastStatsSignature: string | null = null;
 let isPollingInFlight = false;
 let lastKnownHealthUrl = '';
 
-const NORMAL_POLL_INTERVAL = 4500;
-const MAX_BACKOFF_INTERVAL = 30000;
+const NORMAL_POLL_INTERVAL = 4000;
+const MAX_BACKOFF_INTERVAL = 25000;
 const TAB_ID = Math.random().toString(36).substring(2);
 
 // BroadcastChannel for instant local cross-tab sync
@@ -140,6 +140,9 @@ export function initRealtimeSync(queryClient: QueryClient) {
   const scheduleNextPoll = (delayMs?: number) => {
     if (destroyed) return;
     if (pollTimeout) clearTimeout(pollTimeout);
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
     const computedDelay =
       delayMs ??
       (consecutiveFailures === 0
@@ -152,7 +155,10 @@ export function initRealtimeSync(queryClient: QueryClient) {
 
   const runCloudSyncPoll = async (forcePullOnFirstOrChange = false) => {
     if (destroyed || isPollingInFlight) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (!forcePullOnFirstOrChange && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       consecutiveFailures++;
       emitRealtimeStatus(false, { reason: 'offline' });
       scheduleNextPoll();
@@ -161,45 +167,59 @@ export function initRealtimeSync(queryClient: QueryClient) {
 
     isPollingInFlight = true;
     try {
-      const { db, getCloudApiUrl, markCloudApiStatus } = await import('./db');
-      const statsUrl = getCloudApiUrl('/api/cloud-db/stats');
+      const [{ db, getCloudApiUrl, getCloudTargetBases, markCloudApiStatus }, { replaySyncQueue, getPendingQueueLength }] = await Promise.all([
+        import('./db'),
+        import('./syncQueue'),
+      ]);
+
+      // Flush pending local mutations before pulling so this device doesn't pull stale state over queued writes
+      if (getPendingQueueLength() > 0) {
+        await replaySyncQueue(true).catch(() => {});
+      }
+
+      const bases = getCloudTargetBases();
       const currentBase = getCloudApiUrl('');
       if (lastKnownHealthUrl && lastKnownHealthUrl !== currentBase) {
         lastStatsSignature = null;
       }
       lastKnownHealthUrl = currentBase;
 
-      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const tId = ctrl ? setTimeout(() => ctrl.abort(), 4500) : null;
+      const fetchBaseStats = async (base: string) => {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const tId = ctrl ? setTimeout(() => ctrl.abort(), 4500) : null;
+        try {
+          const res = await fetch(`${base}/api/cloud-db/stats`, {
+            method: 'GET',
+            cache: 'no-store',
+            ...(ctrl ? { signal: ctrl.signal } : {}),
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (!res.ok || !ct.includes('application/json')) return null;
+          const json = await res.json();
+          return json?.stats || null;
+        } catch {
+          return null;
+        } finally {
+          if (tId) clearTimeout(tId);
+        }
+      };
 
-      const res = await fetch(statsUrl, {
-        method: 'GET',
-        cache: 'no-store',
-        ...(ctrl ? { signal: ctrl.signal } : {})
-      });
-      if (tId) clearTimeout(tId);
+      const statsResults = await Promise.all(bases.map((b) => fetchBaseStats(b)));
+      const validStats = statsResults.filter(Boolean);
 
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('application/json')) {
+      if (validStats.length === 0) {
         consecutiveFailures++;
         markCloudApiStatus(false);
-        emitRealtimeStatus(false, { status: res.status });
-        return;
-      }
-
-      const json = await res.json();
-      const stats = json?.stats;
-      if (!stats) {
-        consecutiveFailures++;
-        emitRealtimeStatus(false, { reason: 'invalid_stats' });
+        emitRealtimeStatus(false, { reason: 'unreachable' });
         return;
       }
 
       consecutiveFailures = 0;
       markCloudApiStatus(true);
-      emitRealtimeStatus(true, { url: currentBase, updatedAt: stats.updated_at, forceEmit: lastStatsSignature === null });
+      const primaryStats = validStats[0];
+      emitRealtimeStatus(true, { url: currentBase, updatedAt: primaryStats.updated_at, forceEmit: lastStatsSignature === null });
 
-      const nextSignature = buildStatsSignature(stats);
+      const nextSignature = statsResults.map((s) => (s ? buildStatsSignature(s) : 'offline')).join('||');
       const isInitialPoll = lastStatsSignature === null;
       const remoteChanged = !isInitialPoll && nextSignature !== lastStatsSignature;
       lastStatsSignature = nextSignature;
@@ -211,7 +231,12 @@ export function initRealtimeSync(queryClient: QueryClient) {
           broadcastLocalChange();
           window.dispatchEvent(
             new CustomEvent('supabase_realtime_change', {
-              detail: { table: 'all', eventType: 'SYNC', source: 'cloudflare-d1', stats }
+              detail: { table: 'all', eventType: 'SYNC', source: 'cloudflare-d1', stats: primaryStats }
+            })
+          );
+          window.dispatchEvent(
+            new CustomEvent('cloud_sync_completed', {
+              detail: { timestamp: Date.now(), hasChanged: true, source: 'realtime-poll' }
             })
           );
         }
@@ -232,7 +257,11 @@ export function initRealtimeSync(queryClient: QueryClient) {
   };
 
   const handleVisibilityChange = () => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
+      if (pollTimeout) clearTimeout(pollTimeout);
+      pollTimeout = null;
+    } else if (document.visibilityState === 'visible') {
       handleImmediateWake();
     }
   };
@@ -246,22 +275,33 @@ export function initRealtimeSync(queryClient: QueryClient) {
 
   const handleCloudSyncCompleted = async () => {
     try {
-      const { getCloudApiUrl } = await import('./db');
-      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const tId = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
-      const res = await fetch(getCloudApiUrl('/api/cloud-db/stats'), {
-        method: 'GET',
-        cache: 'no-store',
-        ...(ctrl ? { signal: ctrl.signal } : {})
-      });
-      if (tId) clearTimeout(tId);
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const json = await res.json();
-        if (json?.stats) {
-          lastStatsSignature = buildStatsSignature(json.stats);
-          emitRealtimeStatus(true, { url: getCloudApiUrl('') });
-        }
+      const { getCloudApiUrl, getCloudTargetBases } = await import('./db');
+      const bases = getCloudTargetBases();
+      const statsResults = await Promise.all(
+        bases.map(async (base) => {
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const tId = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+          try {
+            const res = await fetch(`${base}/api/cloud-db/stats`, {
+              method: 'GET',
+              cache: 'no-store',
+              ...(ctrl ? { signal: ctrl.signal } : {}),
+            });
+            const ct = res.headers.get('content-type') || '';
+            if (res.ok && ct.includes('application/json')) {
+              const json = await res.json();
+              return json?.stats || null;
+            }
+          } catch {}
+          finally {
+            if (tId) clearTimeout(tId);
+          }
+          return null;
+        })
+      );
+      if (statsResults.some(Boolean)) {
+        lastStatsSignature = statsResults.map((s) => (s ? buildStatsSignature(s) : 'offline')).join('||');
+        emitRealtimeStatus(true, { url: getCloudApiUrl('') });
       }
     } catch {
       // Ignored

@@ -67,13 +67,6 @@ export default function Dashboard() {
     queryKey: ['sales'],
     queryFn: () => db.sales.list(),
     staleTime: 1000 * 60 * 3,
-    refetchInterval: (query) => {
-      const salesData = query.state.data as any[];
-      if (salesData && salesData.some(s => !s.signature_data && !s.signed_at)) {
-        return 30000;
-      }
-      return false;
-    }
   });
 
   const { data: clients = [], isLoading: isLoadingClients, refetch: refetchClients } = useQuery({
@@ -110,7 +103,8 @@ export default function Dashboard() {
       }
     },
     staleTime: 30000,
-    refetchInterval: 45000,
+    refetchInterval: 60000,
+    refetchIntervalInBackground: false,
   });
 
   const [isSendingAutomation, setIsSendingAutomation] = useState(false);

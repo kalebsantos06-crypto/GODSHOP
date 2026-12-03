@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, Suspense, lazy } from 'react';
 import { getBaseUrl, copyToClipboard, shareContent, getCurrentAppOrigin, isPrivateOrPreviewOrigin } from '../utils/url';
 import { 
   generateRegistrationLink, 
@@ -11,9 +11,6 @@ import { getRealtimeStatus } from '../services/realtime';
 import { Plus, Trash2, Phone, Edit2, MessageCircle, Link as LinkIcon, Copy, Check, Mail, FileText, MapPin, Eye, Shield, Laptop, Calendar, User, Info, Smartphone, FileSpreadsheet, X, Sparkles, ZoomIn, ZoomOut, RotateCw, Printer, Download, CreditCard, ExternalLink, Lock, RefreshCw, Share2, Camera, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import ConfirmationModal from '../components/ui/ConfirmationModal';
-import WhatsAppStatusModal from '../components/WhatsAppStatusModal';
-import BillingChargeModal from '../components/BillingChargeModal';
-import ClientPhotoCapture from '../components/ClientPhotoCapture';
 import { WhatsAppStatusType } from '../lib/whatsappUtils';
 import { useAuth } from '../types/AuthContext';
 import { cn } from '../lib/utils';
@@ -25,6 +22,10 @@ import { formatBRL } from '../lib/formatCurrency';
 import { InstallmentBillingCalculation } from '../types';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { buildSearchIndex, filterIndexedItems } from '../lib/searchIndex';
+
+const WhatsAppStatusModal = lazy(() => import('../components/WhatsAppStatusModal'));
+const BillingChargeModal = lazy(() => import('../components/BillingChargeModal'));
+const ClientPhotoCapture = lazy(() => import('../components/ClientPhotoCapture'));
 
 export default function Clients() {
   const { user } = useAuth();
@@ -405,7 +406,8 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
       }
     },
     enabled: true,
-    refetchInterval: 10000, // auto-refetch every 10 seconds to catch remote registrations
+    refetchInterval: 20000,
+    refetchIntervalInBackground: false,
   });
 
   // Track real-time Cloudflare D1 connection state cleanly
@@ -667,7 +669,16 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
     queryFn: () => db.collection_snapshots.list(),
   });
 
-  const billingConfig = useMemo(() => getBillingConfig(), [billingChargeModalOpen, selectedPreviewClient]);
+  const [billingConfig, setBillingConfig] = useState(() => getBillingConfig());
+  useEffect(() => {
+    const refreshBilling = () => setBillingConfig(getBillingConfig());
+    window.addEventListener('billing_config_updated', refreshBilling);
+    window.addEventListener('settings_updated', refreshBilling);
+    return () => {
+      window.removeEventListener('billing_config_updated', refreshBilling);
+      window.removeEventListener('settings_updated', refreshBilling);
+    };
+  }, []);
 
   const billingPortfolio = useMemo(
     () =>
@@ -683,14 +694,16 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
     [sales, clients, iphones, consoles, products, billingConfig, collectionSnapshots]
   );
 
-  const salesCountByClientId = useMemo(() => {
+  const { salesCountByClientId, salesTotalByClientId } = useMemo(() => {
     const counts = new Map<string, number>();
+    const totals = new Map<string, number>();
     for (const s of sales) {
       if (s?.client_id) {
         counts.set(s.client_id, (counts.get(s.client_id) || 0) + 1);
+        totals.set(s.client_id, (totals.get(s.client_id) || 0) + (Number(s.sell_price) || 0));
       }
     }
-    return counts;
+    return { salesCountByClientId: counts, salesTotalByClientId: totals };
   }, [sales]);
 
   const overdueByClientKey = useMemo(() => {
@@ -1409,17 +1422,19 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
 
             {/* Seção 3: Foto do Cliente, Documento & Assinatura Digital */}
             <div className="pt-4 border-t border-white/5 space-y-6">
-              <ClientPhotoCapture
-                variant="dark"
-                value={clientPhoto}
-                capturedAt={clientPhotoCapturedAt}
-                onChange={(dataUrl, ts) => {
-                  setClientPhoto(dataUrl);
-                  setClientPhotoCapturedAt(ts || '');
-                }}
-                title="Foto de Identificação do Cliente"
-                helperText="Capture ou anexe a foto do cliente para vincular ao cadastro (utilizada para confirmação de identidade e eventual acionamento de autoridades, se necessário)."
-              />
+              <Suspense fallback={<div className="h-24 rounded-xl bg-muted/20 animate-pulse" />}>
+                <ClientPhotoCapture
+                  variant="dark"
+                  value={clientPhoto}
+                  capturedAt={clientPhotoCapturedAt}
+                  onChange={(dataUrl, ts) => {
+                    setClientPhoto(dataUrl);
+                    setClientPhotoCapturedAt(ts || '');
+                  }}
+                  title="Foto de Identificação do Cliente"
+                  helperText="Capture ou anexe a foto do cliente para vincular ao cadastro (utilizada para confirmação de identidade e eventual acionamento de autoridades, se necessário)."
+                />
+              </Suspense>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -2038,17 +2053,13 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
                   <div className="text-center sm:text-left">
                     <span className="block text-[10px] text-neutral-400 uppercase font-bold">Compras Realizadas</span>
                     <span className="text-xl sm:text-2xl font-black text-white font-mono tabular-nums">
-                      {sales.filter((s: any) => s.client_id === selectedPreviewClient.id).length}
+                      {salesCountByClientId.get(selectedPreviewClient.id) || 0}
                     </span>
                   </div>
                   <div className="text-center sm:text-left">
                     <span className="block text-[10px] text-neutral-400 uppercase font-bold">Valor Total Comprado</span>
                     <span className="text-xl sm:text-2xl font-black text-emerald-400 font-mono tabular-nums">
-                      {new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(
-                        sales
-                          .filter((s: any) => s.client_id === selectedPreviewClient.id)
-                          .reduce((acc: number, s: any) => acc + (s.sell_price || 0), 0)
-                      )}
+                      {formatBRL(salesTotalByClientId.get(selectedPreviewClient.id) || 0)}
                     </span>
                   </div>
                 </div>
@@ -2567,24 +2578,32 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
       )}
 
       {/* MODAL DE STATUS WHATSAPP */}
-      <WhatsAppStatusModal
-        isOpen={statusModalOpen}
-        onClose={() => setStatusModalOpen(false)}
-        clientName={statusClientData?.name || ''}
-        clientPhone={statusClientData?.phone || ''}
-        itemName={statusClientData?.itemName || ''}
-        defaultStatusType={statusDefaultType}
-      />
+      {statusModalOpen && (
+        <Suspense fallback={null}>
+          <WhatsAppStatusModal
+            isOpen={statusModalOpen}
+            onClose={() => setStatusModalOpen(false)}
+            clientName={statusClientData?.name || ''}
+            clientPhone={statusClientData?.phone || ''}
+            itemName={statusClientData?.itemName || ''}
+            defaultStatusType={statusDefaultType}
+          />
+        </Suspense>
+      )}
 
       {/* MODAL DE COBRANÇA INTELIGENTE E JUROS DIÁRIOS WHATSAPP */}
-      <BillingChargeModal
-        isOpen={billingChargeModalOpen}
-        onClose={() => {
-          setBillingChargeModalOpen(false);
-          setSelectedBillingCalc(null);
-        }}
-        calculation={selectedBillingCalc}
-      />
+      {billingChargeModalOpen && (
+        <Suspense fallback={null}>
+          <BillingChargeModal
+            isOpen={billingChargeModalOpen}
+            onClose={() => {
+              setBillingChargeModalOpen(false);
+              setSelectedBillingCalc(null);
+            }}
+            calculation={selectedBillingCalc}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

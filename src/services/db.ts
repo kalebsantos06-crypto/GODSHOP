@@ -1,6 +1,6 @@
 import { supabase, clearStaleAuthTokens } from '../lib/supabase';
 import { iPhone, Client, Supplier, Sale, PriceTableItem, Console, ProductPhoto, Product } from '../types';
-import { broadcastLocalChange } from './realtime';
+import { broadcastLocalChange, triggerRealtimeSyncNow } from './realtime';
 import { enqueueOfflineOperation, removeOfflineOperationsForRecord, replaySyncQueue } from './syncQueue';
 import { safeSetLocalStorage, safeSaveStoreSetting } from '../utils/imageStorageUtils';
 import {
@@ -541,20 +541,16 @@ const getLocalData = (table: string): any[] => {
   }
 };
 
-let isPushingToCloud = false;
+let hasPendingCloudPush = false;
+let needsFollowupPush = false;
 let cloudPushTimeout: any = null;
-const scheduleCloudPush = () => {
-  if (isPushingToCloud) return;
+const scheduleCloudPush = (delayMs = 550) => {
+  hasPendingCloudPush = true;
   if (cloudPushTimeout) clearTimeout(cloudPushTimeout);
   cloudPushTimeout = setTimeout(() => {
-    if (isPushingToCloud) return;
-    isPushingToCloud = true;
-    db.pushToCloud()
-      .catch(() => {})
-      .finally(() => {
-        isPushingToCloud = false;
-      });
-  }, 1000);
+    cloudPushTimeout = null;
+    db.pushToCloud(true).catch(() => {});
+  }, delayMs);
 };
 
 const sanitizeForLocalStorage = (table: string, data: any[]): any[] => {
@@ -579,10 +575,23 @@ const sanitizeForLocalStorage = (table: string, data: any[]): any[] => {
 
 const setLocalData = (table: string, data: any[], skipBroadcast = false) => {
   try {
+    const storageKey = `db_fallback_${table}`;
     const sanitized = sanitizeForLocalStorage(table, data);
     let currentData = sanitized;
     let jsonStr = JSON.stringify(currentData);
-    let saved = safeSetLocalStorage(`db_fallback_${table}`, jsonStr);
+
+    const existingRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(storageKey) : null;
+    if (existingRaw === jsonStr) {
+      primeCachedLocalJson(storageKey, jsonStr, currentData);
+      if (!skipBroadcast) {
+        invalidateReadCache(table);
+        broadcastLocalChange(table);
+        scheduleCloudPush();
+      }
+      return;
+    }
+
+    let saved = safeSetLocalStorage(storageKey, jsonStr);
     
     // If saving failed due to storage limits, try to reduce the amount of data progressively
     if (!saved && sanitized.length > 20) {
@@ -592,14 +601,14 @@ const setLocalData = (table: string, data: any[], skipBroadcast = false) => {
         const toRemove = Math.max(5, Math.floor(currentData.length * 0.2));
         currentData = currentData.slice(toRemove);
         jsonStr = JSON.stringify(currentData);
-        saved = safeSetLocalStorage(`db_fallback_${table}`, jsonStr);
+        saved = safeSetLocalStorage(storageKey, jsonStr);
       }
     }
 
     if (saved) {
-      primeCachedLocalJson(`db_fallback_${table}`, jsonStr, currentData);
+      primeCachedLocalJson(storageKey, jsonStr, currentData);
     } else {
-      invalidateCachedLocalJson(`db_fallback_${table}`);
+      invalidateCachedLocalJson(storageKey);
     }
     
     if (!skipBroadcast) {
@@ -631,8 +640,8 @@ const generateId = (): string => {
 // --- SERVER CLOUD DATABASE ENGINE (MULTI-DEVICE SYNCHRONIZATION) ---
 let lastCloudApiCheck = 0;
 let cloudApiAvailable = true;
-const CLOUD_API_RETRY_INTERVAL = 60000; // 60s backoff if server is unreachable or rate-limited
-let pushDebounceTimer: any = null;
+const CLOUD_API_RETRY_INTERVAL = 5000; // Fast 5s backoff for passive reads; writes always try immediately
+const PRODUCTION_CLOUD_URL = 'https://godshop.pages.dev';
 
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
@@ -642,10 +651,15 @@ if (typeof window !== 'undefined') {
 }
 
 const shouldAttemptCloudFetch = (): boolean => {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
   if (!cloudApiAvailable && Date.now() - lastCloudApiCheck < CLOUD_API_RETRY_INTERVAL) {
     return false;
   }
+  return true;
+};
+
+const isOnlineForCloudWrite = (): boolean => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
   return true;
 };
 
@@ -692,12 +706,39 @@ export const getCloudApiUrl = (endpoint: string): string => {
     }
   }
   if (!baseUrl) {
-    // Default fallback to the Cloudflare Pages production domain
-    baseUrl = 'https://godshop.pages.dev';
+    baseUrl = PRODUCTION_CLOUD_URL;
   }
   const cleanBase = baseUrl.replace(/\/$/, '');
   const cleanEnd = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   return `${cleanBase}${cleanEnd}`;
+};
+
+export const getCloudTargetBases = (): string[] => {
+  const primary = getCloudApiUrl('').replace(/\/$/, '');
+  const bases = [primary];
+  if (typeof window !== 'undefined') {
+    try {
+      const customServer = localStorage.getItem('custom_cloud_server_url');
+      const origin = window.location.origin || '';
+      if (!customServer && !primary.includes('godshop.pages.dev') && origin.startsWith('http')) {
+        bases.push(PRODUCTION_CLOUD_URL);
+      }
+    } catch {}
+  }
+  return Array.from(new Set(bases));
+};
+
+const fetchWithCloudTimeout = async (url: string, init: RequestInit, timeoutMs = 12000): Promise<Response> => {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const tId = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
+  } finally {
+    if (tId) clearTimeout(tId);
+  }
 };
 
 export const checkD1CloudHealth = async (): Promise<{
@@ -712,14 +753,7 @@ export const checkD1CloudHealth = async (): Promise<{
   const healthUrl = getCloudApiUrl('/api/d1/health');
   const start = Date.now();
   try {
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const tId = ctrl ? setTimeout(() => ctrl.abort(), 4500) : null;
-    const res = await fetch(healthUrl, {
-      method: 'GET',
-      cache: 'no-store',
-      ...(ctrl ? { signal: ctrl.signal } : {})
-    });
-    if (tId) clearTimeout(tId);
+    const res = await fetchWithCloudTimeout(healthUrl, { method: 'GET', cache: 'no-store' }, 5000);
     const ct = res.headers.get('content-type') || '';
     if (res.ok && ct.includes('application/json')) {
       const json = await res.json();
@@ -765,7 +799,7 @@ export const notifyDataMutation = (table: string, action: 'create' | 'update' | 
       window.dispatchEvent(new CustomEvent('device_data_mutated', { detail: { table, action, item } }));
       broadcastLocalChange(table);
     }
-    
+
     // Enqueue mutation for persistent offline replay when online
     if (item && item.id) {
       const qAction = action === 'delete' ? 'delete' : 'upsert';
@@ -773,153 +807,256 @@ export const notifyDataMutation = (table: string, action: 'create' | 'update' | 
     }
 
     // Attempt instant replay if network is online
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
-      replaySyncQueue().catch(() => {});
+    if (typeof navigator !== 'undefined' && navigator.onLine !== false) {
+      replaySyncQueue(true).catch(() => {});
     }
 
-    // Debounce cloud push so consecutive writes batch cleanly without triggering rate limits
-    if (pushDebounceTimer) clearTimeout(pushDebounceTimer);
-    pushDebounceTimer = setTimeout(() => {
-      pushDebounceTimer = null;
-      db.pushToCloud().catch(err => console.warn('[Auto Cloud Push] Warn:', err));
-    }, 1500);
+    // Debounced full cloud push (shares single timer with scheduleCloudPush & never drops consecutive writes)
+    scheduleCloudPush(450);
   } catch (e) {}
 };
+
+function mergeCloudSnapshotMaps(primaryData: any, mirrorData: any): any {
+  if (!primaryData) return mirrorData;
+  if (!mirrorData) return primaryData;
+  const merged: any = {
+    ...mirrorData,
+    ...primaryData,
+    deleted_ids: { ...(mirrorData.deleted_ids || {}), ...(primaryData.deleted_ids || {}) },
+    store_settings: { ...(mirrorData.store_settings || {}), ...(primaryData.store_settings || {}) },
+    custom_payments: { ...(mirrorData.custom_payments || {}), ...(primaryData.custom_payments || {}) },
+    custom_frequencies: { ...(mirrorData.custom_frequencies || {}), ...(primaryData.custom_frequencies || {}) },
+    custom_installments: { ...(mirrorData.custom_installments || {}), ...(primaryData.custom_installments || {}) },
+  };
+  for (const table of ALL_APP_TABLES) {
+    const delSet = new Set<string>([
+      ...(Array.isArray(mirrorData.deleted_ids?.[table]) ? mirrorData.deleted_ids[table] : []),
+      ...(Array.isArray(primaryData.deleted_ids?.[table]) ? primaryData.deleted_ids[table] : []),
+    ]);
+    merged.deleted_ids[table] = Array.from(delSet);
+    const map = new Map<string, any>();
+    for (const r of (Array.isArray(mirrorData[table]) ? mirrorData[table] : [])) {
+      if (r?.id && !delSet.has(r.id)) map.set(r.id, r);
+    }
+    for (const r of (Array.isArray(primaryData[table]) ? primaryData[table] : [])) {
+      if (!r?.id || delSet.has(r.id)) continue;
+      const ex = map.get(r.id);
+      if (!ex) {
+        map.set(r.id, r);
+      } else {
+        const exTime = new Date(ex.updated_at || ex.created_at || 0).getTime() || 0;
+        const pTime = new Date(r.updated_at || r.created_at || 0).getTime() || 0;
+        map.set(r.id, pTime >= exTime ? { ...ex, ...r } : { ...r, ...ex });
+      }
+    }
+    merged[table] = Array.from(map.values());
+  }
+  const pUpd = String(primaryData.updated_at || '');
+  const mUpd = String(mirrorData.updated_at || '');
+  merged.updated_at = mUpd > pUpd ? mUpd : pUpd;
+  return merged;
+}
 
 export const cloudApi = {
   fetchTable: async (table: string): Promise<any[]> => {
     if (!shouldAttemptCloudFetch()) return [];
-    try {
-      const res = await fetch(getCloudApiUrl(`/api/cloud-db/${table}`));
-      if (res.ok) {
-        cloudApiAvailable = true;
-        const json = await res.json();
-        return Array.isArray(json.data) ? json.data : [];
-      } else {
-        cloudApiAvailable = false;
-        lastCloudApiCheck = Date.now();
-      }
-    } catch (e) {
-      cloudApiAvailable = false;
-      lastCloudApiCheck = Date.now();
+    const bases = getCloudTargetBases();
+    for (const base of bases) {
+      try {
+        const res = await fetchWithCloudTimeout(`${base}/api/cloud-db/${encodeURIComponent(table)}`, { method: 'GET', cache: 'no-store' }, 9000);
+        if (res.ok) {
+          cloudApiAvailable = true;
+          const json = await res.json();
+          if (Array.isArray(json.data)) return json.data;
+        }
+      } catch {}
     }
+    cloudApiAvailable = false;
+    lastCloudApiCheck = Date.now();
     return [];
   },
 
-  upsertItem: async (table: string, item: any): Promise<void> => {
-    if (!shouldAttemptCloudFetch()) return;
-    try {
-      if (!item || !item.id) return;
-      const res = await fetch(getCloudApiUrl(`/api/cloud-db/${table}`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(item)
-      });
-      if (res.ok) cloudApiAvailable = true;
-    } catch (e) {
+  upsertItem: async (table: string, item: any): Promise<boolean> => {
+    if (!isOnlineForCloudWrite() || !item || !item.id) return false;
+    const stamped = { ...item, updated_at: item.updated_at || new Date().toISOString() };
+    const bases = getCloudTargetBases();
+    const results = await Promise.all(
+      bases.map(async (base) => {
+        try {
+          const res = await fetchWithCloudTimeout(
+            `${base}/api/cloud-db/${encodeURIComponent(table)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(stamped),
+            },
+            12000
+          );
+          if (!res.ok) return false;
+          const json = await res.json().catch(() => ({}));
+          return json?.success !== false;
+        } catch {
+          return false;
+        }
+      })
+    );
+    const anyOk = results.some(Boolean);
+    if (anyOk) {
+      cloudApiAvailable = true;
+      lastCloudApiCheck = 0;
+      removeOfflineOperationsForRecord(table, String(item.id));
+      triggerRealtimeSyncNow();
+    } else {
       cloudApiAvailable = false;
       lastCloudApiCheck = Date.now();
     }
+    return anyOk;
   },
 
-  updateItem: async (table: string, id: string, data: any): Promise<void> => {
-    if (!shouldAttemptCloudFetch()) return;
-    try {
-      if (!id) return;
-      const res = await fetch(getCloudApiUrl(`/api/cloud-db/${table}/${id}`), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-      });
-      if (res.ok) cloudApiAvailable = true;
-    } catch (e) {
+  updateItem: async (table: string, id: string, data: any): Promise<boolean> => {
+    if (!isOnlineForCloudWrite() || !id) return false;
+    const stamped = { ...data, id, updated_at: data?.updated_at || new Date().toISOString() };
+    const bases = getCloudTargetBases();
+    const results = await Promise.all(
+      bases.map(async (base) => {
+        try {
+          const res = await fetchWithCloudTimeout(
+            `${base}/api/cloud-db/${encodeURIComponent(table)}/${encodeURIComponent(id)}`,
+            {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(stamped),
+            },
+            12000
+          );
+          if (!res.ok) return false;
+          const json = await res.json().catch(() => ({}));
+          return json?.success !== false;
+        } catch {
+          return false;
+        }
+      })
+    );
+    const anyOk = results.some(Boolean);
+    if (anyOk) {
+      cloudApiAvailable = true;
+      lastCloudApiCheck = 0;
+      removeOfflineOperationsForRecord(table, id);
+      triggerRealtimeSyncNow();
+    } else {
       cloudApiAvailable = false;
       lastCloudApiCheck = Date.now();
     }
+    return anyOk;
   },
 
-  deleteItem: async (table: string, id: string): Promise<void> => {
-    if (!shouldAttemptCloudFetch()) return;
-    try {
-      if (!id) return;
-      const res = await fetch(getCloudApiUrl(`/api/cloud-db/${table}/${id}`), {
-        method: 'DELETE'
-      });
-      if (res.ok) cloudApiAvailable = true;
-    } catch (e) {
+  deleteItem: async (table: string, id: string): Promise<boolean> => {
+    if (!isOnlineForCloudWrite() || !id) return false;
+    const bases = getCloudTargetBases();
+    const results = await Promise.all(
+      bases.map(async (base) => {
+        try {
+          const res = await fetchWithCloudTimeout(
+            `${base}/api/cloud-db/${encodeURIComponent(table)}/${encodeURIComponent(id)}`,
+            { method: 'DELETE' },
+            10000
+          );
+          return res.ok || res.status === 404;
+        } catch {
+          return false;
+        }
+      })
+    );
+    const anyOk = results.some(Boolean);
+    if (anyOk) {
+      cloudApiAvailable = true;
+      lastCloudApiCheck = 0;
+      removeOfflineOperationsForRecord(table, id);
+      triggerRealtimeSyncNow();
+    } else {
       cloudApiAvailable = false;
       lastCloudApiCheck = Date.now();
     }
+    return anyOk;
   },
 
   pullAll: async (): Promise<any> => {
     if (!shouldAttemptCloudFetch()) return null;
-    try {
-      const ctrl = new AbortController();
-      const tId = setTimeout(() => ctrl.abort(), 3500);
-      const res = await fetch(getCloudApiUrl('/api/cloud-db'), { signal: ctrl.signal });
-      clearTimeout(tId);
-      if (res.ok) {
-        cloudApiAvailable = true;
-        const json = await res.json();
-        return json.data || null;
-      } else {
-        cloudApiAvailable = false;
-        lastCloudApiCheck = Date.now();
-      }
-    } catch (e) {
-      cloudApiAvailable = false;
-      lastCloudApiCheck = Date.now();
+    const bases = getCloudTargetBases();
+    const settled = await Promise.all(
+      bases.map(async (base) => {
+        try {
+          const res = await fetchWithCloudTimeout(`${base}/api/cloud-db`, { method: 'GET', cache: 'no-store' }, 20000);
+          if (res.ok) {
+            const json = await res.json();
+            return json.data || null;
+          }
+        } catch {}
+        return null;
+      })
+    );
+    const valid = settled.filter(Boolean);
+    if (valid.length > 0) {
+      cloudApiAvailable = true;
+      lastCloudApiCheck = 0;
+      return valid.reduce((acc, cur) => mergeCloudSnapshotMaps(acc, cur));
     }
+    cloudApiAvailable = false;
+    lastCloudApiCheck = Date.now();
     return null;
   },
 
   pushAll: async (data: any): Promise<any> => {
-    if (!shouldAttemptCloudFetch()) return null;
-    try {
-      const ctrl = new AbortController();
-      const tId = setTimeout(() => ctrl.abort(), 3500);
-      const res = await fetch(getCloudApiUrl('/api/cloud-db/push'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ data }),
-        signal: ctrl.signal
-      });
-      clearTimeout(tId);
-      if (res.ok) {
-        cloudApiAvailable = true;
-        const json = await res.json();
-        return json.data || null;
-      } else {
-        cloudApiAvailable = false;
-        lastCloudApiCheck = Date.now();
-      }
-    } catch (e) {
-      cloudApiAvailable = false;
-      lastCloudApiCheck = Date.now();
+    if (!isOnlineForCloudWrite()) return null;
+    const bases = getCloudTargetBases();
+    const settled = await Promise.all(
+      bases.map(async (base) => {
+        try {
+          const res = await fetchWithCloudTimeout(
+            `${base}/api/cloud-db/push`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ data }),
+            },
+            20000
+          );
+          if (res.ok) {
+            const json = await res.json();
+            return json.data || null;
+          }
+        } catch {}
+        return null;
+      })
+    );
+    const valid = settled.filter(Boolean);
+    if (valid.length > 0) {
+      cloudApiAvailable = true;
+      lastCloudApiCheck = 0;
+      triggerRealtimeSyncNow();
+      return valid.reduce((acc, cur) => mergeCloudSnapshotMaps(acc, cur));
     }
+    cloudApiAvailable = false;
+    lastCloudApiCheck = Date.now();
     return null;
   },
 
   getStats: async (): Promise<any> => {
     if (!shouldAttemptCloudFetch()) return null;
-    try {
-      const ctrl = new AbortController();
-      const tId = setTimeout(() => ctrl.abort(), 3500);
-      const res = await fetch(getCloudApiUrl('/api/cloud-db/stats'), { signal: ctrl.signal });
-      clearTimeout(tId);
-      if (res.ok) {
-        cloudApiAvailable = true;
-        const json = await res.json();
-        return json.stats || null;
-      } else {
-        cloudApiAvailable = false;
-        lastCloudApiCheck = Date.now();
-      }
-    } catch (e) {
-      cloudApiAvailable = false;
-      lastCloudApiCheck = Date.now();
+    const bases = getCloudTargetBases();
+    for (const base of bases) {
+      try {
+        const res = await fetchWithCloudTimeout(`${base}/api/cloud-db/stats`, { method: 'GET', cache: 'no-store' }, 5000);
+        if (res.ok) {
+          cloudApiAvailable = true;
+          lastCloudApiCheck = 0;
+          const json = await res.json();
+          if (json.stats) return json.stats;
+        }
+      } catch {}
     }
+    cloudApiAvailable = false;
+    lastCloudApiCheck = Date.now();
     return null;
   }
 };
@@ -1063,6 +1200,34 @@ function normalizeKnownSaleRecord(s: any): any {
   return s;
 }
 
+const listIdMapCache = new WeakMap<any[], Map<string, any>>();
+let lastPublicSalesExpressSweepTs = 0;
+
+function getIndexedMapForList(list: any[] | undefined): Map<string, any> | null {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  let map = listIdMapCache.get(list);
+  if (!map) {
+    map = new Map<string, any>();
+    for (const entry of list) {
+      if (entry?.id) map.set(entry.id, entry);
+    }
+    listIdMapCache.set(list, map);
+  }
+  return map;
+}
+
+function getFastCatalogItem(list: any[] | undefined, id: string | undefined | null, fallbackTable: string): any {
+  if (!id) return undefined;
+  const primaryMap = getIndexedMapForList(list);
+  if (primaryMap) {
+    const hit = primaryMap.get(id);
+    if (hit) return hit;
+  }
+  const cachedLocal = getCachedLocalJson<any[]>(`db_fallback_${fallbackTable}`, []);
+  const localMap = getIndexedMapForList(cachedLocal);
+  return localMap ? localMap.get(id) : undefined;
+}
+
 export const db = {
   clearUser: () => {
     authenticatedUserId = null;
@@ -1096,13 +1261,13 @@ export const db = {
         } else if (explicitBuy > 0) {
           totalBuy += explicitBuy * qty;
         } else if (item.type === 'iphone') {
-          const iphone = iphonesList.find((i: any) => i.id === item.id) || getLocalData('iphones').find((i: any) => i.id === item.id);
+          const iphone = getFastCatalogItem(iphonesList, item.id, 'iphones');
           totalBuy += Number(iphone?.buy_price || iphone?.cost_price || 0) * qty;
         } else if (item.type === 'console') {
-          const consoleItem = consolesList.find((c: any) => c.id === item.id) || getLocalData('consoles').find((c: any) => c.id === item.id);
+          const consoleItem = getFastCatalogItem(consolesList, item.id, 'consoles');
           totalBuy += Number(consoleItem?.buy_price || consoleItem?.cost_price || 0) * qty;
         } else if (item.type === 'product') {
-          const prod = productsList.find((p: any) => p.id === item.id) || getLocalData('products').find((p: any) => p.id === item.id);
+          const prod = getFastCatalogItem(productsList, item.id, 'products');
           totalBuy += Number(prod?.buy_price || prod?.cost_price || 0) * qty;
         } else {
           totalBuy += Number(item.price || 0) * qty;
@@ -1119,15 +1284,15 @@ export const db = {
             : null)
     );
     if (!buyPrice && resolvedIphoneId) {
-      const iphone = iphonesList.find((i: any) => i.id === resolvedIphoneId) || getLocalData('iphones').find((i: any) => i.id === resolvedIphoneId);
+      const iphone = getFastCatalogItem(iphonesList, resolvedIphoneId, 'iphones');
       if (iphone) buyPrice = Number(iphone.buy_price || iphone.cost_price || 0);
     }
     if (!buyPrice && sale?.console_id) {
-      const consoleItem = consolesList.find((c: any) => c.id === sale.console_id) || getLocalData('consoles').find((c: any) => c.id === sale.console_id);
+      const consoleItem = getFastCatalogItem(consolesList, sale.console_id, 'consoles');
       if (consoleItem) buyPrice = Number(consoleItem.buy_price || consoleItem.cost_price || 0);
     }
     if (!buyPrice && sale?.product_id) {
-      const prodItem = productsList.find((p: any) => p.id === sale.product_id) || getLocalData('products').find((p: any) => p.id === sale.product_id);
+      const prodItem = getFastCatalogItem(productsList, sale.product_id, 'products');
       if (prodItem) buyPrice = Number(prodItem.buy_price || prodItem.cost_price || 0);
     }
     if (!buyPrice) {
@@ -1136,12 +1301,12 @@ export const db = {
       if (saleId === '8c306f94-7380-4c59-bccc-b9b9076392c4') {
         buyPrice = 3150;
       } else if (saleId === '7ab8846f-1d26-4591-908c-b8fa6742edfb' || clientName.includes('paula')) {
-        const poco = iphonesList.find((i: any) => i.id === '089025de-e939-432c-8204-29f95ed02821' || i.model?.toLowerCase().includes('poco x6'))
-          || getLocalData('iphones').find((i: any) => i.id === '089025de-e939-432c-8204-29f95ed02821' || i.model?.toLowerCase().includes('poco x6'));
+        const poco = getFastCatalogItem(iphonesList, '089025de-e939-432c-8204-29f95ed02821', 'iphones')
+          || iphonesList.find((i: any) => i.model?.toLowerCase().includes('poco x6'));
         buyPrice = poco ? Number(poco.buy_price || poco.cost_price || 700) : 700;
       } else if (saleId === 'd9d66639-2db6-4991-9074-39d019d80097' || (clientName.includes('yuri') && Number(sale?.sell_price) === 1950)) {
-        const moto = iphonesList.find((i: any) => i.id === '6a34a484-559e-47ea-b9b7-bf3d5819f81b' || i.model?.toLowerCase().includes('moto g86'))
-          || getLocalData('iphones').find((i: any) => i.id === '6a34a484-559e-47ea-b9b7-bf3d5819f81b' || i.model?.toLowerCase().includes('moto g86'));
+        const moto = getFastCatalogItem(iphonesList, '6a34a484-559e-47ea-b9b7-bf3d5819f81b', 'iphones')
+          || iphonesList.find((i: any) => i.model?.toLowerCase().includes('moto g86'));
         buyPrice = moto ? Number(moto.buy_price || moto.cost_price || 1400) : 1400;
       }
     }
@@ -1252,6 +1417,7 @@ export const db = {
 
       let totalImported = 0;
       let hasChanged = false;
+      const saleTimestampComparison = new Map<string, { localTime: number; cloudTime: number }>();
 
       for (const table of ALL_APP_TABLES) {
         if (cloudData.deleted_ids && Array.isArray(cloudData.deleted_ids[table])) {
@@ -1278,28 +1444,37 @@ export const db = {
           if (item && item.id && !deletedSet.has(item.id)) {
             const existing = itemMap.get(item.id);
             if (!existing) {
+              if (table === 'sales') {
+                saleTimestampComparison.set(item.id, {
+                  localTime: 0,
+                  cloudTime: new Date(item.updated_at || item.created_at || 0).getTime() || 0,
+                });
+              }
               itemMap.set(item.id, item);
             } else {
-              const localTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
-              const cloudTime = new Date(item.updated_at || item.created_at || 0).getTime();
+              const localTime = new Date(existing.updated_at || existing.created_at || 0).getTime() || 0;
+              const cloudTime = new Date(item.updated_at || item.created_at || 0).getTime() || 0;
+              const isCloudNewer = cloudTime > localTime + 500;
+              const isLocalNewer = localTime > cloudTime + 500;
 
-              // Whichever is newer takes precedence
-              let merged = cloudTime >= localTime
-                ? { ...existing, ...item }
-                : { ...item, ...existing };
-                
-              // If incoming from cloud is missing fields that local has, protect them if local is newer
-              if (localTime > cloudTime) {
-                merged = { ...item, ...existing };
+              if (table === 'sales') {
+                saleTimestampComparison.set(item.id, { localTime, cloudTime });
               }
 
-              // Special handling for sales: protect installments paid and installment payment schedule
+              // Whichever is newer takes precedence
+              let merged = isLocalNewer
+                ? { ...item, ...existing }
+                : { ...existing, ...item };
+
+              // Special handling for sales: honor newer edits (including payment reverts) while guarding concurrent writes
               if (table === 'sales') {
                 const exPaid = Number(existing.installments_paid) || 0;
                 const cloudPaid = Number(item.installments_paid) || 0;
                 
-                if (cloudTime >= localTime) {
-                  merged.installments_paid = item.installments_paid !== undefined ? item.installments_paid : exPaid;
+                if (isCloudNewer && item.installments_paid !== undefined) {
+                  merged.installments_paid = cloudPaid;
+                } else if (isLocalNewer && existing.installments_paid !== undefined) {
+                  merged.installments_paid = exPaid;
                 } else {
                   merged.installments_paid = Math.max(exPaid, cloudPaid);
                 }
@@ -1309,21 +1484,24 @@ export const db = {
                   const exCust = typeof existing.custom_payments === 'string' ? JSON.parse(existing.custom_payments || '{}') : (existing.custom_payments || {});
                   const cloudCust = typeof item.custom_payments === 'string' ? JSON.parse(item.custom_payments || '{}') : (item.custom_payments || {});
                   
-                  const mergedCust = localTime > cloudTime ? { ...cloudCust, ...exCust } : { ...exCust, ...cloudCust };
+                  const mergedCust: Record<string, any> = {};
                   const allKeys = Array.from(new Set([...Object.keys(exCust), ...Object.keys(cloudCust)]));
                   for (const key of allKeys) {
+                    const hasEx = Object.prototype.hasOwnProperty.call(exCust, key);
+                    const hasCloud = Object.prototype.hasOwnProperty.call(cloudCust, key);
                     const exVal = Number(exCust[key]) || 0;
                     const cloudVal = Number(cloudCust[key]) || 0;
-                    if (exVal > 0 && cloudVal > 0) {
-                      mergedCust[key] = localTime > cloudTime ? exVal : cloudVal;
-                    } else if (exVal > 0) {
-                      mergedCust[key] = exVal;
-                    } else if (cloudVal > 0) {
-                      mergedCust[key] = cloudVal;
+
+                    if (isCloudNewer) {
+                      mergedCust[key] = hasCloud ? cloudVal : exVal;
+                    } else if (isLocalNewer) {
+                      mergedCust[key] = hasEx ? exVal : cloudVal;
+                    } else {
+                      mergedCust[key] = cloudVal > 0 ? cloudVal : (exVal > 0 ? exVal : (hasCloud ? cloudVal : exVal));
                     }
                   }
 
-                  if (Object.keys(mergedCust).length > 0) {
+                  if (Object.keys(mergedCust).length > 0 || existing.custom_payments !== undefined || item.custom_payments !== undefined) {
                     merged.custom_payments = JSON.stringify(mergedCust);
                     if (typeof window !== 'undefined') {
                       safeSetLocalStorage(`inst_payments_${item.id}`, JSON.stringify(mergedCust));
@@ -1411,28 +1589,35 @@ export const db = {
         totalImported += merged.length;
       }
 
-      // Restore custom payments dictionary
+      // Restore custom payments dictionary (respecting newer timestamps for payment reverts)
       if (cloudData.custom_payments && typeof cloudData.custom_payments === 'object') {
         for (const [saleId, paymentsJson] of Object.entries(cloudData.custom_payments)) {
           if (typeof paymentsJson === 'string') {
             const current = localStorage.getItem(`inst_payments_${saleId}`);
+            const cmp = saleTimestampComparison.get(saleId);
+            const isCloudNewer = cmp ? cmp.cloudTime > cmp.localTime + 500 : false;
+            const isLocalNewer = cmp ? cmp.localTime > cmp.cloudTime + 500 : false;
+
             if (current !== paymentsJson) {
               let mergedJson = paymentsJson;
               if (current) {
                 try {
                   const currObj = JSON.parse(current);
                   const cloudObj = JSON.parse(paymentsJson);
-                  const mergedObj = { ...currObj, ...cloudObj };
-                  
-                  // Preserve paid installments from either side
+                  const mergedObj: Record<string, any> = {};
+
                   const allKeys = Array.from(new Set([...Object.keys(currObj), ...Object.keys(cloudObj)]));
                   for (const key of allKeys) {
+                    const hasCurr = Object.prototype.hasOwnProperty.call(currObj, key);
+                    const hasCloud = Object.prototype.hasOwnProperty.call(cloudObj, key);
                     const cVal = Number(currObj[key]) || 0;
                     const clVal = Number(cloudObj[key]) || 0;
-                    if (cVal > 0) {
-                      mergedObj[key] = cVal;
-                    } else if (clVal > 0) {
-                      mergedObj[key] = clVal;
+                    if (isCloudNewer) {
+                      mergedObj[key] = hasCloud ? clVal : cVal;
+                    } else if (isLocalNewer) {
+                      mergedObj[key] = hasCurr ? cVal : clVal;
+                    } else {
+                      mergedObj[key] = cVal > 0 ? cVal : (clVal > 0 ? clVal : (hasCloud ? clVal : cVal));
                     }
                   }
                   mergedJson = JSON.stringify(mergedObj);
@@ -1534,15 +1719,17 @@ export const db = {
     return pullFromCloudInFlight;
   },
 
-  // Push all local tables and settings to server cloud database (single-flight + cooldown)
+  // Push all local tables and settings to server cloud database (single-flight + dirty-flag guarantee)
   pushToCloud: async (force = false): Promise<{ success: boolean; message: string; data?: any }> => {
     if (pushToCloudInFlight) {
+      needsFollowupPush = true;
       return pushToCloudInFlight;
     }
-    if (!force && Date.now() - lastPushToCloudTs < 4000) {
+    if (!force && !hasPendingCloudPush && Date.now() - lastPushToCloudTs < 4000) {
       return { success: true, message: 'Envio recente em dia.' };
     }
 
+    hasPendingCloudPush = false;
     pushToCloudInFlight = (async () => {
     try {
       const dataToPush: any = {};
@@ -1604,6 +1791,7 @@ export const db = {
           data: result
         };
       }
+      hasPendingCloudPush = true;
       // If cloudApi is not reachable (e.g. standalone EXE/APK outside web server), push directly to Supabase!
       try {
         const syncRes = await db.syncAll();
@@ -1625,11 +1813,18 @@ export const db = {
 
       return { success: false, message: 'Falha ao salvar dados na nuvem.' };
     } catch (e: any) {
+      hasPendingCloudPush = true;
       console.error('[Cloud Push] Error:', e);
       return { success: false, message: 'Erro ao enviar dados para a nuvem: ' + (e.message || 'Falha de rede') };
     }
     })().finally(() => {
       pushToCloudInFlight = null;
+      if (needsFollowupPush || hasPendingCloudPush) {
+        needsFollowupPush = false;
+        setTimeout(() => {
+          db.pushToCloud(true).catch(() => {});
+        }, 250);
+      }
     });
     return pushToCloudInFlight;
   },
@@ -2395,22 +2590,31 @@ export const db = {
           // Check for RLS violation
           if (attemptError.code === '42501' || attemptError.message?.includes('row-level security')) {
             console.warn('RLS Violation on clients table. Using local fallback.', attemptError);
-            const fallbackItem = { ...insertData } as Client;
+            const fallbackNow = new Date().toISOString();
+            const fallbackItem = { ...insertData, created_at: insertData.created_at || fallbackNow, updated_at: fallbackNow } as Client;
             const local = getLocalData('clients');
             setLocalData('clients', [...local, fallbackItem]);
-            cloudApi.upsertItem('clients', fallbackItem).catch(err => console.warn('[Cloud Upsert Client] Warn:', err));
             notifyDataMutation('clients', 'create', fallbackItem);
+            await Promise.race([
+              cloudApi.upsertItem('clients', fallbackItem).catch(() => false),
+              new Promise((r) => setTimeout(r, 2000)),
+            ]);
             return fallbackItem;
           }
           throw attemptError;
         }
 
+        const clientNow = new Date().toISOString();
+        const canonicalItem = { ...insertData, ...newItem, created_at: newItem?.created_at || insertData.created_at || clientNow, updated_at: clientNow } as Client;
         const local = getLocalData('clients');
-        const updatedLocal = [...local.filter(l => l.id !== newItem.id), newItem];
+        const updatedLocal = [...local.filter(l => l.id !== canonicalItem.id), canonicalItem];
         setLocalData('clients', updatedLocal);
-        cloudApi.upsertItem('clients', newItem).catch(err => console.warn('[Cloud Upsert Client] Warn:', err));
-        notifyDataMutation('clients', 'create', newItem);
-        return newItem as Client;
+        notifyDataMutation('clients', 'create', canonicalItem);
+        await Promise.race([
+          cloudApi.upsertItem('clients', canonicalItem).catch(err => console.warn('[Cloud Upsert Client] Warn:', err)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
+        return canonicalItem;
       } catch (err: any) {
         if (isConnectionError(err)) {
           notifyOffline(err);
@@ -2431,24 +2635,31 @@ export const db = {
         const now = new Date().toISOString();
         if (localExisting) {
           console.log(`Local existing client found. Updating...`);
+          const updated = { ...localExisting, ...data, updated_at: now } as Client;
           const updatedLocalList = local.map(item => 
-            item.id === localExisting.id ? { ...item, ...data, updated_at: now } : item
+            item.id === localExisting.id ? updated : item
           );
           setLocalData('clients', updatedLocalList);
-          const updated = { ...localExisting, ...data, updated_at: now } as Client;
-          cloudApi.upsertItem('clients', updated).catch(err => console.warn('[Cloud Upsert Client] Warn:', err));
           notifyDataMutation('clients', 'update', updated);
+          await Promise.race([
+            cloudApi.upsertItem('clients', updated).catch(err => console.warn('[Cloud Upsert Client] Warn:', err)),
+            new Promise((r) => setTimeout(r, 2000)),
+          ]);
           return updated;
         } else {
           const newItem = { ...data, id, updated_at: now, created_at: now } as Client;
           setLocalData('clients', [...local, newItem]);
-          cloudApi.upsertItem('clients', newItem).catch(err => console.warn('[Cloud Upsert Client] Warn:', err));
           notifyDataMutation('clients', 'create', newItem);
+          await Promise.race([
+            cloudApi.upsertItem('clients', newItem).catch(err => console.warn('[Cloud Upsert Client] Warn:', err)),
+            new Promise((r) => setTimeout(r, 2000)),
+          ]);
           return newItem;
         }
       }
     },
     update: async (id: string, data: Partial<Client>) => {
+      const now = new Date().toISOString();
       try {
         const updateData = sanitizeClientForSupabase({ ...data });
 
@@ -2459,7 +2670,6 @@ export const db = {
         }
 
         try {
-          const now = new Date().toISOString();
           const cleanDataForDb: any = { ...updateData, updated_at: now };
 
           for (let attempt = 0; attempt < 10; attempt++) {
@@ -2482,20 +2692,33 @@ export const db = {
           console.warn('Could not update client in Supabase, continuing with local update:', dbErr);
         }
 
-        const now = new Date().toISOString();
         const local = getLocalData('clients');
-        setLocalData('clients', local.map(item => item.id === id ? { ...item, ...data, updated_at: now } : item));
-        cloudApi.updateItem('clients', id, { ...data, updated_at: now }).catch(err => console.warn('[Cloud Update Client] Warn:', err));
-        notifyDataMutation('clients', 'update', { id, ...data, updated_at: now });
+        const existingLocal = local.find(item => item.id === id) || {};
+        const mergedClient = { ...existingLocal, ...data, id, updated_at: now };
+        setLocalData('clients', local.some(item => item.id === id)
+          ? local.map(item => item.id === id ? mergedClient : item)
+          : [...local, mergedClient]);
+        notifyDataMutation('clients', 'update', mergedClient);
+        await Promise.race([
+          cloudApi.upsertItem('clients', mergedClient).catch(err => console.warn('[Cloud Update Client] Warn:', err)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
       } catch (err: any) {
         if (isConnectionError(err)) {
           notifyOffline(err);
         }
         console.warn('Fallback updating client locally:', err);
         const local = getLocalData('clients');
-        setLocalData('clients', local.map(item => item.id === id ? { ...item, ...data } : item));
-        cloudApi.updateItem('clients', id, data).catch(err => console.warn('[Cloud Update Client] Warn:', err));
-        notifyDataMutation('clients', 'update', { id, ...data });
+        const existingLocal = local.find(item => item.id === id) || {};
+        const mergedClient = { ...existingLocal, ...data, id, updated_at: now };
+        setLocalData('clients', local.some(item => item.id === id)
+          ? local.map(item => item.id === id ? mergedClient : item)
+          : [...local, mergedClient]);
+        notifyDataMutation('clients', 'update', mergedClient);
+        await Promise.race([
+          cloudApi.upsertItem('clients', mergedClient).catch(err => console.warn('[Cloud Update Client] Warn:', err)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
       }
     },
     delete: async (id: string) => {
@@ -2949,6 +3172,7 @@ export const db = {
         if (pendingSyncIds.length > 0) {
           try {
             const chunkSize = 50;
+            const resolvedViaBatch = new Set<string>();
             // 1. First, check Supabase public_sales directly (reliable for APKs and native apps)
             for (let i = 0; i < pendingSyncIds.length; i += chunkSize) {
               const chunk = pendingSyncIds.slice(i, i + chunkSize);
@@ -2970,6 +3194,7 @@ export const db = {
                   const sigIp = sig.signed_ip || sig.sale_data?.signatureInfo?.signed_ip || sig.sale_data?.signed_ip;
                   const sigPhoto = sig.client_photo || sig.sale_data?.client_photo || sig.sale_data?.signatureInfo?.client_photo || sig.sale_data?.client?.foto_cliente_url;
                   const sigPhotoAt = sig.client_photo_captured_at || sig.sale_data?.client_photo_captured_at || sig.sale_data?.signatureInfo?.client_photo_captured_at || sig.sale_data?.client?.foto_cliente_capturada_em;
+                  if (sigData || sigAt) resolvedViaBatch.add(targetSaleId);
 
                   const rowToUpdate = dataById.get(targetSaleId);
                   const pubFreq = normalizeInstallmentFrequency(sig.sale_data?.sale?.installment_frequency);
@@ -3063,49 +3288,55 @@ export const db = {
               }
             }
 
-            // 2. Also attempt Express API sync as secondary fallback when Node server is present
-            await Promise.all(pendingSyncIds.map(async (saleId) => {
-              try {
-                const url = getCloudApiUrl(`/api/public-sales/${saleId}?t=${Date.now()}`);
-                const res = await fetch(url, { cache: 'no-store' });
-                if (res.ok) {
-                  const json = await res.json();
-                  const sigData = json?.signature_data || json?.sale_data?.signatureInfo?.signature_data;
-                  const sigAt = json?.signed_at || json?.sale_data?.signatureInfo?.signed_at;
-                  const sigIp = json?.signed_ip || json?.sale_data?.signatureInfo?.signed_ip;
-                  const sigPhoto = json?.client_photo || json?.sale_data?.client_photo || json?.sale_data?.signatureInfo?.client_photo || json?.client?.foto_cliente_url;
-                  const sigPhotoAt = json?.client_photo_captured_at || json?.sale_data?.client_photo_captured_at || json?.sale_data?.signatureInfo?.client_photo_captured_at || json?.client?.foto_cliente_capturada_em;
+            // 2. Rate-limited secondary fallback for unresolved IDs (avoids N-request HTTP waterfall on every refetch)
+            const unresolvedSyncIds = pendingSyncIds.filter((id) => !resolvedViaBatch.has(id));
+            const nowSweep = Date.now();
+            if (unresolvedSyncIds.length > 0 && nowSweep - lastPublicSalesExpressSweepTs > 30000) {
+              lastPublicSalesExpressSweepTs = nowSweep;
+              const batchSlice = unresolvedSyncIds.slice(0, 8);
+              await Promise.all(batchSlice.map(async (saleId) => {
+                try {
+                  const url = getCloudApiUrl(`/api/public-sales/${saleId}?t=${nowSweep}`);
+                  const res = await fetch(url, { cache: 'no-store' });
+                  if (res.ok) {
+                    const json = await res.json();
+                    const sigData = json?.signature_data || json?.sale_data?.signatureInfo?.signature_data;
+                    const sigAt = json?.signed_at || json?.sale_data?.signatureInfo?.signed_at;
+                    const sigIp = json?.signed_ip || json?.sale_data?.signatureInfo?.signed_ip;
+                    const sigPhoto = json?.client_photo || json?.sale_data?.client_photo || json?.sale_data?.signatureInfo?.client_photo || json?.client?.foto_cliente_url;
+                    const sigPhotoAt = json?.client_photo_captured_at || json?.sale_data?.client_photo_captured_at || json?.sale_data?.signatureInfo?.client_photo_captured_at || json?.client?.foto_cliente_capturada_em;
 
-                  const rowToUpdate = dataById.get(saleId);
-                  if (sigData || sigAt || sigPhoto) {
-                    if (rowToUpdate) {
-                      if (sigData) rowToUpdate.signature_data = sigData;
-                      if (sigAt) rowToUpdate.signed_at = sigAt;
-                      if (sigIp) rowToUpdate.signed_ip = sigIp;
-                      if (sigPhoto) rowToUpdate.client_photo = sigPhoto;
-                      if (sigPhotoAt) rowToUpdate.client_photo_captured_at = sigPhotoAt;
-                    }
-                    const localSales = getLocalData('sales');
-                    setLocalData('sales', localSales.map(s => s.id === saleId ? {
-                      ...s,
-                      ...(sigData ? { signature_data: sigData } : {}),
-                      ...(sigAt ? { signed_at: sigAt } : {}),
-                      ...(sigIp ? { signed_ip: sigIp } : {}),
-                      ...(sigPhoto ? { client_photo: sigPhoto } : {}),
-                      ...(sigPhotoAt ? { client_photo_captured_at: sigPhotoAt } : {}),
-                    } : s));
-                    
-                    if (sigData || sigAt) {
-                      await supabase.from('sales').update({
-                        signature_data: sigData,
-                        signed_at: sigAt,
-                        signed_ip: sigIp
-                      }).eq('id', saleId);
+                    const rowToUpdate = dataById.get(saleId);
+                    if (sigData || sigAt || sigPhoto) {
+                      if (rowToUpdate) {
+                        if (sigData) rowToUpdate.signature_data = sigData;
+                        if (sigAt) rowToUpdate.signed_at = sigAt;
+                        if (sigIp) rowToUpdate.signed_ip = sigIp;
+                        if (sigPhoto) rowToUpdate.client_photo = sigPhoto;
+                        if (sigPhotoAt) rowToUpdate.client_photo_captured_at = sigPhotoAt;
+                      }
+                      const localSales = getLocalData('sales');
+                      setLocalData('sales', localSales.map(s => s.id === saleId ? {
+                        ...s,
+                        ...(sigData ? { signature_data: sigData } : {}),
+                        ...(sigAt ? { signed_at: sigAt } : {}),
+                        ...(sigIp ? { signed_ip: sigIp } : {}),
+                        ...(sigPhoto ? { client_photo: sigPhoto } : {}),
+                        ...(sigPhotoAt ? { client_photo_captured_at: sigPhotoAt } : {}),
+                      } : s));
+                      
+                      if (sigData || sigAt) {
+                        await supabase.from('sales').update({
+                          signature_data: sigData,
+                          signed_at: sigAt,
+                          signed_ip: sigIp
+                        }).eq('id', saleId);
+                      }
                     }
                   }
-                }
-              } catch (err) {}
-            }));
+                } catch (err) {}
+              }));
+            }
           } catch (e) {
             console.error("Signature/Payment sync error:", e);
           }
@@ -3123,7 +3354,16 @@ export const db = {
           .map(row => {
             const localItem = finalLocalMap.get(row.id);
             const cloudItem = cloudSalesMap.get(row.id);
-            const instPaid = (row.installments_paid !== undefined && row.installments_paid !== null)
+            const localTimeMs = localItem?.updated_at ? new Date(localItem.updated_at).getTime() : 0;
+            const rowTimeMs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+            const isRowNewer = rowTimeMs > localTimeMs + 500;
+            const isLocalNewer = localTimeMs > rowTimeMs + 500;
+
+            const instPaid = isRowNewer && row.installments_paid !== undefined && row.installments_paid !== null
+              ? row.installments_paid
+              : isLocalNewer && localItem?.installments_paid !== undefined && localItem?.installments_paid !== null
+              ? localItem.installments_paid
+              : (row.installments_paid !== undefined && row.installments_paid !== null)
               ? row.installments_paid
               : (localItem?.installments_paid ?? cloudItem?.installments_paid ?? 0);
             
@@ -3132,23 +3372,22 @@ export const db = {
               const rowCust = typeof row.custom_payments === 'string' ? JSON.parse(row.custom_payments || '{}') : (row.custom_payments || {});
               const localCust = typeof localItem?.custom_payments === 'string' ? JSON.parse(localItem.custom_payments || '{}') : (localItem?.custom_payments || {});
               
-              const localTime = localItem?.updated_at ? new Date(localItem.updated_at).getTime() : 0;
-              const rowTime = row.updated_at ? new Date(row.updated_at).getTime() : 0;
-              const mergedCust = localTime > rowTime ? { ...rowCust, ...localCust } : { ...localCust, ...rowCust };
-              
+              const mergedCust: Record<string, any> = {};
               const allKeys = Array.from(new Set([...Object.keys(rowCust), ...Object.keys(localCust)]));
               for (const key of allKeys) {
+                const hasR = Object.prototype.hasOwnProperty.call(rowCust, key);
+                const hasL = Object.prototype.hasOwnProperty.call(localCust, key);
                 const rVal = Number(rowCust[key]) || 0;
                 const lVal = Number(localCust[key]) || 0;
-                if (rVal > 0 && lVal > 0) {
-                  mergedCust[key] = localTime > rowTime ? lVal : rVal;
-                } else if (rVal > 0) {
-                  mergedCust[key] = rVal;
-                } else if (lVal > 0) {
-                  mergedCust[key] = lVal;
+                if (isRowNewer) {
+                  mergedCust[key] = hasR ? rVal : lVal;
+                } else if (isLocalNewer) {
+                  mergedCust[key] = hasL ? lVal : rVal;
+                } else {
+                  mergedCust[key] = rVal > 0 ? rVal : (lVal > 0 ? lVal : (hasR ? rVal : lVal));
                 }
               }
-              if (Object.keys(mergedCust).length > 0) {
+              if (Object.keys(mergedCust).length > 0 || row.custom_payments !== undefined || localItem?.custom_payments !== undefined) {
                 customPayments = JSON.stringify(mergedCust);
                 if (typeof window !== 'undefined') {
                   localStorage.setItem(`inst_payments_${row.id}`, JSON.stringify(mergedCust));
@@ -3483,8 +3722,11 @@ export const db = {
         setLocalData('gifts', updatedGifts);
         setLocalData('products', updatedProducts);
         
-        cloudApi.upsertItem('sales', localNewItem).catch(err => console.warn('[Cloud Upsert Sale] Warn:', err));
         notifyDataMutation('sales', 'create', localNewItem);
+        await Promise.race([
+          cloudApi.upsertItem('sales', localNewItem).catch(err => console.warn('[Cloud Upsert Sale] Warn:', err)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
         return localNewItem as Sale;
       } catch (err: any) {
         notifyOffline(err);
@@ -3547,8 +3789,11 @@ export const db = {
         setLocalData('gifts', updatedGifts);
         setLocalData('products', updatedProducts);
 
-        cloudApi.upsertItem('sales', newItem).catch(err => console.warn('[Cloud Upsert Sale] Warn:', err));
         notifyDataMutation('sales', 'create', newItem);
+        await Promise.race([
+          cloudApi.upsertItem('sales', newItem).catch(err => console.warn('[Cloud Upsert Sale] Warn:', err)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
         return newItem;
       }
     },
@@ -3744,9 +3989,13 @@ export const db = {
           }).catch(() => {});
         }
 
-        // Keep local cache in sync
+        // Keep local cache in sync with full merged record
         const localSales = getLocalData('sales');
-        setLocalData('sales', localSales.map(item => item.id === id ? { ...item, ...data, updated_at: nowIso } : item));
+        const existingLocalSale = localSales.find(item => item.id === id) || {};
+        const mergedLocalSale = { ...existingLocalSale, ...data, id, updated_at: nowIso };
+        setLocalData('sales', localSales.some(item => item.id === id)
+          ? localSales.map(item => item.id === id ? mergedLocalSale : item)
+          : [...localSales, mergedLocalSale]);
 
         if (data.items && Array.isArray(data.items)) {
           const localIphones = getLocalData('iphones');
@@ -3812,8 +4061,11 @@ export const db = {
           setLocalData('consoles', updatedConsoles);
         }
 
-        cloudApi.updateItem('sales', id, { ...data, updated_at: nowIso }).catch(err => console.warn('[Cloud Update Sale] Warn:', err));
-        notifyDataMutation('sales', 'update', { id, ...data, updated_at: nowIso });
+        notifyDataMutation('sales', 'update', mergedLocalSale);
+        await Promise.race([
+          cloudApi.upsertItem('sales', mergedLocalSale).catch(err => console.warn('[Cloud Update Sale] Warn:', err)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
       } catch (err: any) {
         // Fallback to local changes for ANY error to keep app functional
         console.warn('Global error in sales update, falling back to local storage:', err);
@@ -3862,9 +4114,16 @@ export const db = {
           setLocalData('consoles', updatedConsoles);
         }
 
-        setLocalData('sales', localSales.map(item => item.id === id ? { ...item, ...data, updated_at: nowIso } : item));
-        cloudApi.updateItem('sales', id, { ...data, updated_at: nowIso }).catch(err => console.warn('[Cloud Update Sale] Warn:', err));
-        notifyDataMutation('sales', 'update', { id, ...data, updated_at: nowIso });
+        const existingLocalSale = localSales.find(item => item.id === id) || {};
+        const mergedLocalSale = { ...existingLocalSale, ...data, id, updated_at: nowIso };
+        setLocalData('sales', localSales.some(item => item.id === id)
+          ? localSales.map(item => item.id === id ? mergedLocalSale : item)
+          : [...localSales, mergedLocalSale]);
+        notifyDataMutation('sales', 'update', mergedLocalSale);
+        await Promise.race([
+          cloudApi.upsertItem('sales', mergedLocalSale).catch(err => console.warn('[Cloud Update Sale] Warn:', err)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
       }
     },
     delete: async (id: string) => {
@@ -4566,8 +4825,11 @@ export const db = {
       };
       const local = getLocalData('collection_history');
       setLocalData('collection_history', [record, ...local.filter((i: any) => i?.id !== id)]);
-      cloudApi.upsertItem('collection_history', record);
       notifyDataMutation('collection_history', 'create', record);
+      await Promise.race([
+        cloudApi.upsertItem('collection_history', record).catch(() => false),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
       return record;
     },
     update: async (id: string, data: any) => {
@@ -4584,8 +4846,11 @@ export const db = {
         'collection_history',
         local.map((i: any) => (i?.id === id ? updated : i))
       );
-      cloudApi.upsertItem('collection_history', updated);
       notifyDataMutation('collection_history', 'update', updated);
+      await Promise.race([
+        cloudApi.upsertItem('collection_history', updated).catch(() => false),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
       return updated;
     }
   },
@@ -4638,8 +4903,11 @@ export const db = {
         ? local.map((i: any) => (i?.id === id ? record : i))
         : [...local, record];
       setLocalData('collection_snapshots', nextList);
-      cloudApi.upsertItem('collection_snapshots', record);
       notifyDataMutation('collection_snapshots', existing ? 'update' : 'create', record);
+      await Promise.race([
+        cloudApi.upsertItem('collection_snapshots', record).catch(() => false),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
       return record;
     }
   },

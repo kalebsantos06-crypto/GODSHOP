@@ -1,5 +1,6 @@
 // Cloudflare D1 SQLite & Offline-First Adapter for GODSHOP Pro
 // Replaces legacy Supabase client cleanly without breaking existing table/auth call sites.
+import { enqueueOfflineOperation } from '../services/syncQueue';
 
 export const DEFAULT_SUPABASE_URL = '';
 export const DEFAULT_SUPABASE_ANON_KEY = '';
@@ -137,8 +138,10 @@ export async function verifyOfflinePassword(
   }
 }
 
+const PRODUCTION_CLOUD_URL = 'https://godshop.pages.dev';
+
 function getApiBase(): string {
-  if (typeof window === 'undefined') return 'https://godshop.pages.dev';
+  if (typeof window === 'undefined') return PRODUCTION_CLOUD_URL;
   try {
     const customServer = localStorage.getItem('custom_cloud_server_url');
     const origin = window.location.origin || '';
@@ -162,7 +165,22 @@ function getApiBase(): string {
       return customDomain.replace(/\/$/, '');
     }
   } catch {}
-  return 'https://godshop.pages.dev';
+  return PRODUCTION_CLOUD_URL;
+}
+
+function getApiBases(): string[] {
+  const primary = getApiBase();
+  const bases = [primary];
+  if (typeof window !== 'undefined') {
+    try {
+      const origin = window.location.origin || '';
+      const customServer = localStorage.getItem('custom_cloud_server_url');
+      if (!customServer && !primary.includes('godshop.pages.dev') && origin.startsWith('http')) {
+        bases.push(PRODUCTION_CLOUD_URL);
+      }
+    } catch {}
+  }
+  return Array.from(new Set(bases));
 }
 
 function buildAuthUrl(path: string): string {
@@ -402,23 +420,32 @@ class D1TableQueryBuilder implements PromiseLike<{ data: any; error: any; count?
 
   private async execute(): Promise<{ data: any; error: any; count?: number | null }> {
     try {
-      const apiTableUrl = buildAuthUrl(`/api/cloud-db/${encodeURIComponent(this.table)}`);
+      const bases = getApiBases();
       const now = new Date().toISOString();
 
       if (this.op === 'select') {
         let rows: any[] = [];
         let loadedFromApi = false;
-        try {
-          const res = await fetch(apiTableUrl);
-          const ct = res.headers.get('content-type') || '';
-          if (res.ok && ct.includes('application/json')) {
-            const json = await res.json();
-            if (Array.isArray(json?.data)) {
-              rows = json.data;
-              loadedFromApi = true;
+        for (const base of bases) {
+          try {
+            const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), 7000) : null;
+            const res = await fetch(`${base}/api/cloud-db/${encodeURIComponent(this.table)}`, {
+              ...(ctrl ? { signal: ctrl.signal } : {}),
+            }).finally(() => {
+              if (timer) clearTimeout(timer);
+            });
+            const ct = res.headers.get('content-type') || '';
+            if (res.ok && ct.includes('application/json')) {
+              const json = await res.json();
+              if (Array.isArray(json?.data)) {
+                rows = json.data;
+                loadedFromApi = true;
+                break;
+              }
             }
-          }
-        } catch {}
+          } catch {}
+        }
 
         if (!loadedFromApi) {
           rows = readLocalTable(this.table);
@@ -456,7 +483,7 @@ class D1TableQueryBuilder implements PromiseLike<{ data: any; error: any; count?
           ...item,
           id: item?.id || `${this.table}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           created_at: item?.created_at || now,
-          updated_at: now,
+          updated_at: item?.updated_at || now,
         }));
 
         const local = readLocalTable(this.table);
@@ -464,13 +491,29 @@ class D1TableQueryBuilder implements PromiseLike<{ data: any; error: any; count?
           const idx = local.findIndex((r) => r?.id === item.id);
           if (idx >= 0) local[idx] = { ...local[idx], ...item };
           else local.unshift(item);
-          try {
-            await fetch(apiTableUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(item),
-            });
-          } catch {}
+
+          const results = await Promise.all(
+            bases.map(async (base) => {
+              try {
+                const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const timer = ctrl ? setTimeout(() => ctrl.abort(), 9000) : null;
+                const res = await fetch(`${base}/api/cloud-db/${encodeURIComponent(this.table)}`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(item),
+                  ...(ctrl ? { signal: ctrl.signal } : {}),
+                }).finally(() => {
+                  if (timer) clearTimeout(timer);
+                });
+                return res.ok;
+              } catch {
+                return false;
+              }
+            })
+          );
+          if (!results.some(Boolean)) {
+            enqueueOfflineOperation(this.table, 'upsert', item);
+          }
         }
         writeLocalTable(this.table, local);
 
@@ -485,16 +528,35 @@ class D1TableQueryBuilder implements PromiseLike<{ data: any; error: any; count?
         const updatedRows: any[] = [];
         for (let i = 0; i < local.length; i++) {
           if (this.filters.every((fn) => fn(local[i]))) {
-            local[i] = { ...local[i], ...this.payload, updated_at: now };
+            local[i] = { ...local[i], ...this.payload, updated_at: this.payload?.updated_at || now };
             updatedRows.push(local[i]);
             if (local[i]?.id) {
-              try {
-                await fetch(`${apiTableUrl}/${encodeURIComponent(local[i].id)}`, {
-                  method: 'PUT',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(local[i]),
-                });
-              } catch {}
+              const rowToSync = local[i];
+              const results = await Promise.all(
+                bases.map(async (base) => {
+                  try {
+                    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                    const timer = ctrl ? setTimeout(() => ctrl.abort(), 9000) : null;
+                    const res = await fetch(
+                      `${base}/api/cloud-db/${encodeURIComponent(this.table)}/${encodeURIComponent(rowToSync.id)}`,
+                      {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(rowToSync),
+                        ...(ctrl ? { signal: ctrl.signal } : {}),
+                      }
+                    ).finally(() => {
+                      if (timer) clearTimeout(timer);
+                    });
+                    return res.ok;
+                  } catch {
+                    return false;
+                  }
+                })
+              );
+              if (!results.some(Boolean)) {
+                enqueueOfflineOperation(this.table, 'upsert', rowToSync);
+              }
             }
           }
         }
@@ -503,13 +565,33 @@ class D1TableQueryBuilder implements PromiseLike<{ data: any; error: any; count?
         // If no local copy matched an eq('id', ...) filter, still forward PUT to D1 API
         const idEq = this.eqPairs.find(([c]) => c === 'id');
         if (updatedRows.length === 0 && idEq?.[1]) {
-          try {
-            await fetch(`${apiTableUrl}/${encodeURIComponent(String(idEq[1]))}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(this.payload),
-            });
-          } catch {}
+          const targetId = String(idEq[1]);
+          const stampedPatch = { ...this.payload, id: targetId, updated_at: this.payload?.updated_at || now };
+          const results = await Promise.all(
+            bases.map(async (base) => {
+              try {
+                const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const timer = ctrl ? setTimeout(() => ctrl.abort(), 9000) : null;
+                const res = await fetch(
+                  `${base}/api/cloud-db/${encodeURIComponent(this.table)}/${encodeURIComponent(targetId)}`,
+                  {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(stampedPatch),
+                    ...(ctrl ? { signal: ctrl.signal } : {}),
+                  }
+                ).finally(() => {
+                  if (timer) clearTimeout(timer);
+                });
+                return res.ok;
+              } catch {
+                return false;
+              }
+            })
+          );
+          if (!results.some(Boolean)) {
+            enqueueOfflineOperation(this.table, 'update', stampedPatch);
+          }
         }
 
         if (this.singleMode === 'single' || this.singleMode === 'maybeSingle') {
@@ -538,9 +620,29 @@ class D1TableQueryBuilder implements PromiseLike<{ data: any; error: any; count?
         }
 
         for (const delId of deletedIds) {
-          try {
-            await fetch(`${apiTableUrl}/${encodeURIComponent(delId)}`, { method: 'DELETE' });
-          } catch {}
+          const results = await Promise.all(
+            bases.map(async (base) => {
+              try {
+                const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const timer = ctrl ? setTimeout(() => ctrl.abort(), 9000) : null;
+                const res = await fetch(
+                  `${base}/api/cloud-db/${encodeURIComponent(this.table)}/${encodeURIComponent(delId)}`,
+                  {
+                    method: 'DELETE',
+                    ...(ctrl ? { signal: ctrl.signal } : {}),
+                  }
+                ).finally(() => {
+                  if (timer) clearTimeout(timer);
+                });
+                return res.ok || res.status === 404;
+              } catch {
+                return false;
+              }
+            })
+          );
+          if (!results.some(Boolean)) {
+            enqueueOfflineOperation(this.table, 'delete', { id: delId });
+          }
         }
 
         return { data: [], error: null };
@@ -672,15 +774,28 @@ export const supabase = {
           sales[idx] = {
             ...sales[idx],
             installments_paid: args.p_installments_paid ?? sales[idx].installments_paid,
-            custom_payments: args.p_custom_payments ?? sales[idx].custom_payments,
+            custom_payments: args.p_custom_payments ?? args.p_new_payments ?? sales[idx].custom_payments,
             updated_at: new Date().toISOString(),
           };
           writeLocalTable('sales', sales);
-          await fetch(buildAuthUrl(`/api/cloud-db/sales/${encodeURIComponent(args.p_sale_id)}`), {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(sales[idx]),
-          }).catch(() => {});
+          const bases = getApiBases();
+          const results = await Promise.all(
+            bases.map(async (base) => {
+              try {
+                const res = await fetch(`${base}/api/cloud-db/sales/${encodeURIComponent(args.p_sale_id)}`, {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(sales[idx]),
+                });
+                return res.ok;
+              } catch {
+                return false;
+              }
+            })
+          );
+          if (!results.some(Boolean)) {
+            enqueueOfflineOperation('sales', 'upsert', sales[idx]);
+          }
         }
       }
       return { data: null, error: null };
