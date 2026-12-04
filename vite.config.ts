@@ -53,6 +53,7 @@ export default defineConfig(({ command }) => ({
     ],
   },
   optimizeDeps: {
+    entries: ['index.html'],
     holdUntilCrawlEnd: true,
     include: [
       'react',
