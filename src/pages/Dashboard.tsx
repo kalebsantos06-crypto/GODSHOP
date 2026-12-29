@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
 import { getBaseUrl, copyToClipboard } from '../utils/url';
 import { db } from '../services/db';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { DollarSign, Smartphone, ShoppingCart, TrendingUp, RefreshCw, Sparkles, Quote, Database, Coins, Package, ShieldCheck, MessageSquare, Zap, UserCheck, Check, FileCheck } from 'lucide-react';
+import { DollarSign, Smartphone, ShoppingCart, TrendingUp, RefreshCw, Sparkles, Quote, Database, Coins, Package, ShieldCheck, MessageSquare, Zap, UserCheck, Check, FileCheck, CalendarCheck, History, RotateCcw, Download, Layers, Clock } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import StatCard from '../components/shared/StatCard';
 import { formatBRL } from '../lib/formatCurrency';
@@ -11,15 +11,27 @@ const DashboardMonthlyChart = lazy(() => import('../components/DashboardMonthlyC
 import { format, startOfMonth, endOfMonth, eachMonthOfInterval, subMonths } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { calculateReceivablesSummary, parseLocalDate, safeFormatDate, getSaleNotifications } from '../lib/dateUtils';
+import { hasSaleSignature } from '../lib/promissoryNote';
 import { cn } from '../lib/utils';
 import { toast } from 'sonner';
 import { Link } from 'react-router-dom';
 import LoadingScreen from '../components/LoadingScreen';
 import DollarQuoteBannerModal from '../components/DollarQuoteBannerModal';
+import AnnualCashClosingModal from '../components/AnnualCashClosingModal';
 import { useAuth } from '../types/AuthContext';
 import { fetchPendingRemoteClients, dismissPendingRemoteClients } from '../services/clientLinkService';
 import { notificationService } from '../services/notificationService';
 import { soundService } from '../utils/sound';
+import {
+  buildAnnualClosingPreview,
+  createAnnualClosingRecord,
+  downloadClosingCsv,
+  filterSalesForActiveCycle,
+  getLatestActiveClosing,
+  loadAnnualClosingsState,
+  saveAnnualClosingsState,
+} from '../services/annualClosingService';
+import { AnnualClosingsState } from '../types';
 import {
   getNotificationConfig,
   getInAppNotificationFeed,
@@ -93,6 +105,12 @@ export default function Dashboard() {
     staleTime: 1000 * 60 * 5,
   });
 
+  const { data: collectionSnapshots = [] } = useQuery({
+    queryKey: ['collection_snapshots'],
+    queryFn: () => db.collection_snapshots.list(),
+    staleTime: 1000 * 60 * 2,
+  });
+
   const { data: pendingRemoteClients = [], refetch: refetchPendingRemote } = useQuery({
     queryKey: ['pendingRemote', user?.id],
     queryFn: async () => {
@@ -112,6 +130,10 @@ export default function Dashboard() {
   const [notifConfig, setNotifConfig] = useState<NotificationSettingsConfig>(() => getNotificationConfig());
   const [notifFeed, setNotifFeed] = useState<InAppNotificationRecord[]>(() => getInAppNotificationFeed());
   const [approvingRemoteId, setApprovingRemoteId] = useState<string | null>(null);
+  const [annualClosingsState, setAnnualClosingsState] = useState<AnnualClosingsState>(() => loadAnnualClosingsState());
+  const [dashboardView, setDashboardView] = useState<'cycle' | 'geral'>('cycle');
+  const [isClosingModalOpen, setIsClosingModalOpen] = useState(false);
+  const [confirmReopenId, setConfirmReopenId] = useState<string | null>(null);
 
   useEffect(() => {
     const handleSync = (e: any) => {
@@ -124,6 +146,9 @@ export default function Dashboard() {
     };
     const handleFeedUpdate = (e: any) => {
       setNotifFeed(Array.isArray(e?.detail) ? e.detail : getInAppNotificationFeed());
+    };
+    const handleAnnualClosingsUpdate = (e: any) => {
+      setAnnualClosingsState(e?.detail?.records ? e.detail : loadAnnualClosingsState());
     };
     const handleRemoteDismissed = (e: any) => {
       const dismissedIds: string[] = Array.isArray(e?.detail?.clientIds) ? e.detail.clientIds : [];
@@ -146,11 +171,13 @@ export default function Dashboard() {
     window.addEventListener('cloud_sync_completed', handleSync);
     window.addEventListener('notification_settings_updated', handleConfigChange);
     window.addEventListener('godshop_notifications_feed_updated', handleFeedUpdate);
+    window.addEventListener('annual_closings_updated', handleAnnualClosingsUpdate);
     window.addEventListener('remote_client_dismissed', handleRemoteDismissed);
     return () => {
       window.removeEventListener('cloud_sync_completed', handleSync);
       window.removeEventListener('notification_settings_updated', handleConfigChange);
       window.removeEventListener('godshop_notifications_feed_updated', handleFeedUpdate);
+      window.removeEventListener('annual_closings_updated', handleAnnualClosingsUpdate);
       window.removeEventListener('remote_client_dismissed', handleRemoteDismissed);
     };
   }, [queryClient, refetchPendingRemote]);
@@ -208,39 +235,78 @@ export default function Dashboard() {
     );
   }, [products, availableIphones, availableConsoles]);
   const availableCount = availableIphones.length + availableConsoles.length + availableProducts.length;
-  const soldCount = sales.length;
-  
-  const receivablesSummary = useMemo(() => {
+
+  const latestClosing = useMemo(
+    () => getLatestActiveClosing(annualClosingsState),
+    [annualClosingsState]
+  );
+
+  const cycleSales = useMemo(
+    () => filterSalesForActiveCycle(sales, annualClosingsState),
+    [sales, annualClosingsState]
+  );
+
+  const allTimeSummary = useMemo(() => {
     return calculateReceivablesSummary(
       sales,
-      (sale) => db.getProfit(sale, iphones, consoles, products)
+      (sale) => db.getProfit(sale, iphones, consoles, products),
+      collectionSnapshots
     );
-  }, [sales, iphones, consoles, products]);
+  }, [sales, iphones, consoles, products, collectionSnapshots]);
+
+  const cycleSummary = useMemo(() => {
+    return calculateReceivablesSummary(
+      cycleSales,
+      (sale) => db.getProfit(sale, iphones, consoles, products),
+      collectionSnapshots
+    );
+  }, [cycleSales, iphones, consoles, products, collectionSnapshots]);
+
+  const displayedSales = dashboardView === 'geral' ? sales : cycleSales;
+  const displayedSummary = dashboardView === 'geral' ? allTimeSummary : cycleSummary;
+  const soldCount = displayedSales.length;
 
   const {
     totalProfit,
     totalRevenue,
     totalReceived,
-    totalRemainingBalance,
     totalReceivedProfit,
+  } = displayedSummary;
+
+  // Pending receivables ALWAYS stay visible across ALL sales (including closed years)
+  const {
+    totalRemainingBalance,
     totalPendingProfit,
-  } = receivablesSummary;
+  } = allTimeSummary;
 
   const totalStockCost = useMemo(() => {
     return availableIphones.reduce((sum, i) => sum + (Number(i.buy_price) || 0), 0) +
            availableConsoles.reduce((sum, c) => sum + (Number(c.buy_price) || 0), 0) +
            availableProducts.reduce((sum, p) => sum + (Number(p.buy_price || p.cost_price) || 0), 0);
   }, [availableIphones, availableConsoles, availableProducts]);
+
+  const closingPreview = useMemo(() => {
+    return buildAnnualClosingPreview({
+      allSales: sales,
+      clients,
+      snapshots: collectionSnapshots,
+      getSaleProfit: (sale) => db.getProfit(sale, iphones, consoles, products),
+      state: annualClosingsState,
+      stockCount: availableCount,
+      stockCost: totalStockCost,
+    });
+  }, [sales, clients, collectionSnapshots, iphones, consoles, products, annualClosingsState, availableCount, totalStockCost]);
+
   const pendingSignatureSales = useMemo(
-    () => sales.filter(s => !s.signature_data && !s.signed_at),
-    [sales]
+    () => displayedSales.filter(s => !hasSaleSignature(s)),
+    [displayedSales]
   );
   const pendingSales = pendingSignatureSales.length;
-  const signedSales = sales.length - pendingSales;
-  const signatureRate = sales.length ? (signedSales / sales.length) * 100 : 0;
+  const signedSales = displayedSales.length - pendingSales;
+  const signatureRate = displayedSales.length ? (signedSales / displayedSales.length) * 100 : 0;
 
   const profitPreview = useMemo(() => {
-    return sales.slice(0, 3).map(sale => {
+    return displayedSales.slice(0, 3).map(sale => {
       let label = 'Venda';
       if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
         label = sale.items.map((it: any) => it.name).join(' + ');
@@ -264,10 +330,10 @@ export default function Dashboard() {
         sublabel: safeFormatDate(sale.sale_date, 'dd/MM')
       };
     });
-  }, [sales, iphones, consoles, products, iphonesById, consolesById, productsById, clientsById]);
+  }, [displayedSales, iphones, consoles, products, iphonesById, consolesById, productsById, clientsById]);
 
   const revenuePreview = useMemo(() => {
-    return sales.slice(0, 3).map(sale => {
+    return displayedSales.slice(0, 3).map(sale => {
       let label = 'Venda';
       if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
         label = sale.items.map((it: any) => it.name).join(' + ');
@@ -291,7 +357,7 @@ export default function Dashboard() {
         sublabel: safeFormatDate(sale.sale_date, 'dd/MM')
       };
     });
-  }, [sales, iphonesById, consolesById, productsById, clientsById]);
+  }, [displayedSales, iphonesById, consolesById, productsById, clientsById]);
 
   const stockCostPreview = useMemo(() => {
     const items = [
@@ -310,7 +376,7 @@ export default function Dashboard() {
   }, [availableIphones, availableConsoles, availableProducts]);
 
   const salesPreview = useMemo(() => {
-    return sales.slice(0, 3).map(sale => {
+    return displayedSales.slice(0, 3).map(sale => {
       let label = 'Venda';
       if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
         label = sale.items.map((it: any) => it.name).join(' + ');
@@ -334,7 +400,7 @@ export default function Dashboard() {
         sublabel: sale.payment_method
       };
     });
-  }, [sales, iphonesById, consolesById, productsById, clientsById]);
+  }, [displayedSales, iphonesById, consolesById, productsById, clientsById]);
 
   const stockPreview = useMemo(() => {
     const items = [
@@ -355,7 +421,7 @@ export default function Dashboard() {
   // Single-pass O(Sales) aggregation replacing nested O(Models * Sales * Devices) loops
   const avgProfitPreview = useMemo(() => {
     const statsByModel = new Map<string, { sum: number; count: number }>();
-    for (const s of (sales || [])) {
+    for (const s of (displayedSales || [])) {
       if (!s) continue;
       const dev = s.iphone_id ? iphonesById.get(s.iphone_id) : (s.console_id ? consolesById.get(s.console_id) : undefined);
       const model = dev?.model;
@@ -376,7 +442,7 @@ export default function Dashboard() {
         value: formatBRL(item.avg),
         sublabel: 'Média por modelo'
       }));
-  }, [iphones, consoles, products, sales, iphonesById, consolesById]);
+  }, [iphones, consoles, products, displayedSales, iphonesById, consolesById]);
 
   const monthlyData = useMemo(() => {
     try {
@@ -393,7 +459,7 @@ export default function Dashboard() {
         lucro: 0,
       }));
 
-      for (const sale of (sales || [])) {
+      for (const sale of (displayedSales || [])) {
         if (!sale || !sale.sale_date) continue;
         const dMs = parseLocalDate(sale.sale_date).getTime();
         if (isNaN(dMs)) continue;
@@ -410,11 +476,11 @@ export default function Dashboard() {
     } catch (e) {
       return [];
     }
-  }, [sales, iphones, consoles, products]);
+  }, [displayedSales, iphones, consoles, products]);
 
   const allNotificationsList = useMemo(() => {
-    return getSaleNotifications(sales || [], clients || [], iphones || [], consoles || []);
-  }, [sales, clients, iphones, consoles]);
+    return getSaleNotifications(sales || [], clients || [], iphones || [], consoles || [], collectionSnapshots || []);
+  }, [sales, clients, iphones, consoles, collectionSnapshots]);
 
   const advanceDaysWindow = Number.isFinite(notifConfig.advanceDays) ? notifConfig.advanceDays : 2;
   const dueBillingAlerts = useMemo(
@@ -480,6 +546,61 @@ export default function Dashboard() {
     }
   };
 
+  const adminName = user?.name || user?.email || 'Administrador';
+
+  const handleConfirmAnnualClosing = async ({
+    year,
+    label,
+    notes,
+  }: {
+    year: number;
+    label: string;
+    notes: string;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const record = createAnnualClosingRecord({
+      year,
+      label,
+      notes,
+      closedBy: adminName,
+      preview: closingPreview,
+    });
+    const nextState: AnnualClosingsState = {
+      records: [record, ...annualClosingsState.records],
+      updatedAt: nowIso,
+    };
+    await saveAnnualClosingsState(nextState);
+    setAnnualClosingsState(nextState);
+    setDashboardView('cycle');
+    setIsClosingModalOpen(false);
+    db.pushToCloud(true).catch(() => {});
+    toast.success(`${record.label} concluído! O ciclo foi zerado e as parcelas a receber permanecem visíveis.`);
+  };
+
+  const handleReopenClosing = async (closingId: string) => {
+    const nowIso = new Date().toISOString();
+    const nextRecords = annualClosingsState.records.map((rec) =>
+      rec.id === closingId
+        ? {
+            ...rec,
+            reopened: true,
+            reopenedAt: nowIso,
+            reopenedBy: adminName,
+            updatedAt: nowIso,
+          }
+        : rec
+    );
+    const nextState: AnnualClosingsState = {
+      records: nextRecords,
+      updatedAt: nowIso,
+    };
+    await saveAnnualClosingsState(nextState);
+    setAnnualClosingsState(nextState);
+    setConfirmReopenId(null);
+    db.pushToCloud(true).catch(() => {});
+    toast.success('Fechamento reaberto! As vendas voltaram para o ciclo atual.');
+  };
+
   const handleRefreshAll = async () => {
     const toastId = toast.loading('Sincronizando dados...');
     try {
@@ -496,6 +617,7 @@ export default function Dashboard() {
         refetchAccessorySales(),
         refetchPendingRemote(),
         refetchTip(),
+        queryClient.invalidateQueries({ queryKey: ['collection_snapshots'] }),
         queryClient.invalidateQueries({ queryKey: ['dollarQuoteDetails'] }),
         queryClient.invalidateQueries({ queryKey: ['dollarRate'] })
       ]);
@@ -797,13 +919,64 @@ export default function Dashboard() {
         </div>
       )}
 
+      {/* Barra de controle do Ciclo Anual */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/60 backdrop-blur-md px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 min-w-0">
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-muted/70 border border-border/60 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDashboardView('cycle')}
+              className={cn(
+                'inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer',
+                dashboardView === 'cycle'
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <Clock className="h-3.5 w-3.5" />
+              Ciclo Atual
+            </button>
+            <button
+              type="button"
+              onClick={() => setDashboardView('geral')}
+              className={cn(
+                'inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer',
+                dashboardView === 'geral'
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              Resumo Geral
+            </button>
+          </div>
+
+          <span className="text-xs text-muted-foreground tabular-nums truncate">
+            {dashboardView === 'geral'
+              ? 'Visão acumulada · Todos os anos e ciclos'
+              : latestClosing
+                ? `Ciclo aberto · Último fechamento: ${latestClosing.label} (${safeFormatDate(latestClosing.closedAt, 'dd/MM/yyyy')})`
+                : 'Ciclo aberto · Acumulado desde o início'}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setIsClosingModalOpen(true)}
+          className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
+        >
+          <CalendarCheck className="h-3.5 w-3.5" />
+          Fechamento Anual
+        </button>
+      </div>
+
       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-3 2xl:grid-cols-6 gap-4 sm:gap-5">
         <StatCard title="Lucro Total" value={formatBRL(totalProfit)} icon={DollarSign} color="green" preview={profitPreview} />
         <StatCard title="Faturamento Bruto" value={formatBRL(totalRevenue)} icon={Coins} color="primary" preview={revenuePreview} />
         <StatCard title="Vendas Realizadas" value={soldCount} icon={ShoppingCart} color="primary" preview={salesPreview} />
         <StatCard title="Em Estoque" value={availableCount} icon={Smartphone} color="yellow" preview={stockPreview} />
         <StatCard title="Custo de Estoque" value={formatBRL(totalStockCost)} icon={Package} color="yellow" preview={stockCostPreview} />
-        <StatCard title="Lucro Médio" value={formatBRL(sales.length ? totalProfit / sales.length : 0)} icon={TrendingUp} color="primary" preview={avgProfitPreview} />
+        <StatCard title="Lucro Médio" value={formatBRL(displayedSales.length ? totalProfit / displayedSales.length : 0)} icon={TrendingUp} color="primary" preview={avgProfitPreview} />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -819,36 +992,46 @@ export default function Dashboard() {
               <div className="flex justify-between items-center p-3 rounded-lg bg-primary/5 border border-primary/10">
                 <div className="flex flex-col">
                   <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Faturamento Bruto</span>
-                  <span className="text-sm font-medium">Total Geral de Vendas</span>
+                  <span className="text-sm font-medium">
+                    {dashboardView === 'geral' ? 'Total Geral de Vendas' : 'Vendas do Ciclo Atual'}
+                  </span>
                 </div>
-                <span className="text-lg font-bold text-primary">{formatBRL(totalRevenue)}</span>
+                <span className="text-lg font-bold text-primary tabular-nums">{formatBRL(totalRevenue)}</span>
               </div>
 
               <div className="flex justify-between items-center p-3 rounded-lg bg-emerald-500/5 border border-emerald-500/10">
                 <div className="flex flex-col">
                   <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Total Recebido</span>
-                  <span className="text-sm font-medium">Entradas + Parcelas Pagas</span>
+                  <span className="text-sm font-medium">
+                    {dashboardView === 'geral' ? 'Entradas + Parcelas Pagas' : 'Recebido no Ciclo Atual'}
+                  </span>
                 </div>
-                <span className="text-lg font-bold text-emerald-600">{formatBRL(totalReceived)}</span>
+                <span className="text-lg font-bold text-emerald-600 tabular-nums">{formatBRL(totalReceived)}</span>
               </div>
 
               <div className="flex justify-between items-center p-3 rounded-lg bg-amber-500/5 border border-amber-500/10">
-                <div className="flex flex-col">
-                  <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Saldo Pendente</span>
+                <div className="flex flex-col pr-2">
+                  <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Saldo Pendente · Geral</span>
                   <span className="text-sm font-medium">A Receber em Parcelas (Bruto)</span>
+                  {latestClosing && dashboardView === 'cycle' && (
+                    <span className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">
+                      Inclui parcelas de ciclos fechados
+                    </span>
+                  )}
                 </div>
-                <span className="text-lg font-bold text-amber-600">{formatBRL(totalRemainingBalance)}</span>
+                <span className="text-lg font-bold text-amber-600 tabular-nums shrink-0">{formatBRL(totalRemainingBalance)}</span>
               </div>
 
               <div className="flex justify-between items-center p-3 rounded-lg bg-sky-500/5 border border-sky-500/15">
                 <div className="flex flex-col pr-2">
-                  <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Lucro a Receber</span>
+                  <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Lucro a Receber · Geral</span>
                   <span className="text-sm font-medium">Parcelas do Lucro Total</span>
-                  <span className="text-[11px] text-muted-foreground mt-0.5">
-                    Lucro já recebido: <strong className="text-emerald-600">{formatBRL(totalReceivedProfit)}</strong>
+                  <span className="text-[11px] text-muted-foreground mt-0.5 tabular-nums">
+                    Lucro já recebido ({dashboardView === 'geral' ? 'geral' : 'ciclo'}):{' '}
+                    <strong className="text-emerald-600">{formatBRL(totalReceivedProfit)}</strong>
                   </span>
                 </div>
-                <span className="text-lg font-bold text-sky-500 shrink-0">{formatBRL(totalPendingProfit)}</span>
+                <span className="text-lg font-bold text-sky-500 tabular-nums shrink-0">{formatBRL(totalPendingProfit)}</span>
               </div>
 
               <div className="pt-2 mt-2 border-t space-y-1">
@@ -1044,6 +1227,238 @@ export default function Dashboard() {
         </CardContent>
       </Card>
     </div>
+
+      {/* Resumo Geral & Histórico de Fechamentos Anuais */}
+      <Card className="border-none shadow-xl bg-background/60 backdrop-blur-md">
+        <CardHeader className="pb-4 border-b border-border/50">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <CardTitle className="text-lg font-bold flex items-center gap-2">
+                <History className="h-5 w-5 text-primary" />
+                Resumo Geral e Fechamentos Anuais
+              </CardTitle>
+              <p className="text-xs text-muted-foreground">
+                Acumulado permanente de todas as vendas e histórico completo de fechamentos anuais.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsClosingModalOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg border border-border bg-background hover:bg-muted text-xs font-semibold text-foreground transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <CalendarCheck className="h-3.5 w-3.5 text-primary" />
+              Novo Fechamento
+            </button>
+          </div>
+        </CardHeader>
+
+        <CardContent className="pt-5 space-y-6">
+          {/* Totais acumulados permanentes */}
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+            <div className="pb-3 border-b border-border/50 xl:pb-0 xl:border-b-0 xl:pr-4 xl:border-r">
+              <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                Faturamento Geral
+              </span>
+              <span className="text-lg font-bold text-foreground tabular-nums mt-1 block">
+                {formatBRL(allTimeSummary.totalRevenue)}
+              </span>
+            </div>
+
+            <div className="pb-3 border-b border-border/50 xl:pb-0 xl:border-b-0 xl:pr-4 xl:border-r">
+              <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                Total Recebido Geral
+              </span>
+              <span className="text-lg font-bold text-emerald-600 dark:text-emerald-400 tabular-nums mt-1 block">
+                {formatBRL(allTimeSummary.totalReceived)}
+              </span>
+            </div>
+
+            <div className="pb-3 border-b border-border/50 xl:pb-0 xl:border-b-0 xl:pr-4 xl:border-r">
+              <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                Lucro Geral
+              </span>
+              <span className="text-lg font-bold text-foreground tabular-nums mt-1 block">
+                {formatBRL(allTimeSummary.totalProfit)}
+              </span>
+            </div>
+
+            <div className="pb-3 border-b border-border/50 md:pb-0 md:border-b-0 xl:pr-4 xl:border-r">
+              <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                A Receber (Bruto)
+              </span>
+              <span className="text-lg font-bold text-amber-600 dark:text-amber-400 tabular-nums mt-1 block">
+                {formatBRL(allTimeSummary.totalRemainingBalance)}
+              </span>
+            </div>
+
+            <div className="pt-0 xl:pr-4 xl:border-r border-border/50">
+              <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                Lucro a Receber
+              </span>
+              <span className="text-lg font-bold text-sky-600 dark:text-sky-400 tabular-nums mt-1 block">
+                {formatBRL(allTimeSummary.totalPendingProfit)}
+              </span>
+            </div>
+
+            <div>
+              <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                Total de Vendas
+              </span>
+              <span className="text-lg font-bold text-foreground tabular-nums mt-1 block">
+                {sales.length}
+              </span>
+            </div>
+          </div>
+
+          {/* Histórico de fechamentos */}
+          <div className="border-t border-border/60 pt-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                Histórico de Fechamentos ({annualClosingsState.records.length})
+              </h3>
+            </div>
+
+            {annualClosingsState.records.length === 0 ? (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-6 px-4 rounded-xl border border-dashed border-border bg-muted/15">
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-foreground">
+                    Nenhum fechamento anual registrado ainda
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Ao fechar o caixa do ano, os valores do ciclo serão zerados no Dashboard enquanto o estoque e todas as parcelas a receber permanecem visíveis.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsClosingModalOpen(true)}
+                  className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <CalendarCheck className="h-3.5 w-3.5" />
+                  Realizar primeiro fechamento
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto -mx-2 px-2">
+                <table className="w-full min-w-[780px] text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-border/70 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      <th className="py-2.5 pr-4">Fechamento</th>
+                      <th className="py-2.5 px-3">Período</th>
+                      <th className="py-2.5 px-3 text-right">Vendas</th>
+                      <th className="py-2.5 px-3 text-right">Faturamento</th>
+                      <th className="py-2.5 px-3 text-right">Recebido</th>
+                      <th className="py-2.5 px-3 text-right">Lucro</th>
+                      <th className="py-2.5 px-3 text-right">A Receber Transp.</th>
+                      <th className="py-2.5 pl-3 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/50 text-xs">
+                    {annualClosingsState.records.map((rec) => {
+                      const isConfirmingReopen = confirmReopenId === rec.id;
+                      return (
+                        <tr key={rec.id} className="align-middle hover:bg-muted/20 transition-colors">
+                          <td className="py-3 pr-4">
+                            <div className="font-semibold text-foreground">{rec.label}</div>
+                            <div className="text-[11px] text-muted-foreground tabular-nums mt-0.5">
+                              {rec.year} ·{' '}
+                              <span
+                                className={
+                                  rec.reopened
+                                    ? 'text-amber-600 dark:text-amber-400 font-medium'
+                                    : 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                }
+                              >
+                                {rec.reopened ? 'Reaberto' : 'Fechado'}
+                              </span>{' '}
+                              · {safeFormatDate(rec.closedAt, 'dd/MM/yyyy')} · {rec.closedBy}
+                            </div>
+                            {rec.notes && (
+                              <div className="text-[11px] text-muted-foreground/80 mt-0.5 line-clamp-1">
+                                {rec.notes}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-muted-foreground tabular-nums whitespace-nowrap">
+                            {rec.periodStart ? safeFormatDate(rec.periodStart, 'dd/MM/yy') : '—'} –{' '}
+                            {safeFormatDate(rec.periodEnd, 'dd/MM/yy')}
+                          </td>
+                          <td className="py-3 px-3 text-right font-medium text-foreground tabular-nums">
+                            {rec.salesCount}
+                          </td>
+                          <td className="py-3 px-3 text-right font-medium text-foreground tabular-nums whitespace-nowrap">
+                            {formatBRL(rec.grossRevenue)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-medium text-emerald-600 dark:text-emerald-400 tabular-nums whitespace-nowrap">
+                            {formatBRL(rec.totalReceived)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-semibold text-foreground tabular-nums whitespace-nowrap">
+                            {formatBRL(rec.totalProfit)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-medium text-amber-600 dark:text-amber-400 tabular-nums whitespace-nowrap">
+                            {formatBRL(rec.carriedOverPendingGross)}
+                          </td>
+                          <td className="py-3 pl-3 text-right whitespace-nowrap">
+                            {isConfirmingReopen ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleReopenClosing(rec.id)}
+                                  className="inline-flex items-center h-7 px-2.5 rounded-md bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  Confirmar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmReopenId(null)}
+                                  className="inline-flex items-center h-7 px-2.5 rounded-md border border-border bg-background hover:bg-muted text-[11px] font-semibold text-foreground transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  Cancelar
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => downloadClosingCsv(rec)}
+                                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-border bg-background hover:bg-muted text-[11px] font-semibold text-foreground transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                  title="Baixar relatório CSV"
+                                >
+                                  <Download className="h-3 w-3" />
+                                  CSV
+                                </button>
+                                {!rec.reopened && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmReopenId(rec.id)}
+                                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-border bg-background hover:bg-amber-500/10 hover:border-amber-500/40 hover:text-amber-600 dark:hover:text-amber-400 text-[11px] font-semibold text-muted-foreground transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                    title="Reabrir este ciclo"
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                    Reabrir
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      <AnnualCashClosingModal
+        isOpen={isClosingModalOpen}
+        onClose={() => setIsClosingModalOpen(false)}
+        preview={closingPreview}
+        defaultYear={new Date().getFullYear()}
+        closedBy={adminName}
+        onConfirmClose={handleConfirmAnnualClosing}
+      />
   </div>
 );
 }

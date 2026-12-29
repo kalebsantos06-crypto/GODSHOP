@@ -3,6 +3,7 @@ if (typeof window !== 'undefined') {
   try {
     sessionStorage.removeItem('godshop_boot_retry');
     sessionStorage.removeItem('godshop_chunk_reload_at');
+    sessionStorage.removeItem('godshop_boot_reload_state');
   } catch (e) {}
 }
 
@@ -153,6 +154,7 @@ if (typeof window !== 'undefined') {
   try {
     sessionStorage.removeItem('godshop_boot_retry');
     sessionStorage.removeItem('godshop_chunk_reload_at');
+    sessionStorage.removeItem('godshop_boot_reload_state');
   } catch {}
 }
 

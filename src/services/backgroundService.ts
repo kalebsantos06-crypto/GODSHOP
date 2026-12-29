@@ -5,6 +5,8 @@ import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import { backupService } from './backupService';
 import { localBackupStorage } from './localBackupStorage';
 import { notificationService } from './notificationService';
+import { replaySyncQueue } from './syncQueue';
+import { triggerRealtimeSyncNow } from './realtime';
 
 const STORAGE_KEY_BG_ENABLED = 'godshop_background_mode_enabled';
 const LAST_BACKUP_KEY = 'godshop_last_auto_backup_date';
@@ -227,10 +229,6 @@ class BackgroundService {
 
   private async triggerSync(): Promise<void> {
     try {
-      const [{ replaySyncQueue }, { triggerRealtimeSyncNow }] = await Promise.all([
-        import('./syncQueue'),
-        import('./realtime'),
-      ]);
       await replaySyncQueue(true).catch(() => {});
       triggerRealtimeSyncNow();
     } catch {}

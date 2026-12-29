@@ -887,6 +887,29 @@ export interface FormalizationIntegrityResult {
   snapshot?: DocumentFormalizationRecord;
 }
 
+export function hasSaleSignature(sale: any): boolean {
+  if (!sale || typeof sale !== 'object') return false;
+  const storedState = sale.id ? getStoredFormalizationState(sale.id) : null;
+  const snapshot = sale.formalization_snapshot || storedState?.formalization_snapshot || null;
+  const history = Array.isArray(sale.formalization_history) && sale.formalization_history.length > 0
+    ? sale.formalization_history
+    : (Array.isArray(storedState?.formalization_history) ? storedState.formalization_history : []);
+  const directSig =
+    typeof sale.signature_data === 'string' &&
+    sale.signature_data.trim().length > 10 &&
+    sale.signature_data !== '[truncated]';
+  const snapSig =
+    typeof snapshot?.signatureData === 'string' &&
+    snapshot.signatureData.trim().length > 10 &&
+    snapshot.signatureData !== '[truncated]';
+  const histSig = history.some(
+    (rec: any) =>
+      (typeof rec?.signatureData === 'string' && rec.signatureData.trim().length > 10 && rec.signatureData !== '[truncated]') ||
+      Boolean(rec?.signedAt)
+  );
+  return Boolean(directSig || sale.signed_at || snapSig || snapshot?.signedAt || histSig);
+}
+
 export function checkFormalizationIntegrity(
   sale: any,
   currentBundle: PromissoryBundle,
@@ -894,25 +917,31 @@ export function checkFormalizationIntegrity(
   hasSignature?: boolean
 ): FormalizationIntegrityResult {
   const storedState = getStoredFormalizationState(sale?.id);
-  const snapshot =
+  const rawSnapshot =
     explicitSnapshot ||
     sale?.formalization_snapshot ||
     storedState?.formalization_snapshot ||
     null;
+  const history = Array.isArray(sale?.formalization_history) && sale.formalization_history.length > 0
+    ? sale.formalization_history
+    : (Array.isArray(storedState?.formalization_history) ? storedState.formalization_history : []);
+  const historySignedRecord = history.find(
+    (rec: any) =>
+      (typeof rec?.signatureData === 'string' && rec.signatureData.trim().length > 10 && rec.signatureData !== '[truncated]') ||
+      Boolean(rec?.signedAt)
+  );
+  const snapshot = rawSnapshot || historySignedRecord || null;
 
   const signaturePresent = Boolean(
-    hasSignature || sale?.signature_data || sale?.signed_at || snapshot?.signatureData
+    hasSignature ||
+    (sale?.signature_data && sale.signature_data !== '[truncated]') ||
+    sale?.signed_at ||
+    (snapshot?.signatureData && snapshot.signatureData !== '[truncated]') ||
+    snapshot?.signedAt ||
+    historySignedRecord
   );
 
-  if (!snapshot) {
-    if (signaturePresent) {
-      return {
-        status: 'legacy_signed',
-        label: 'Assinado (Compatibilidade)',
-        description: 'Venda assinada anteriormente em formato legado, preservada com compatibilidade total.',
-        mismatchFields: [],
-      };
-    }
+  if (!signaturePresent) {
     return {
       status: 'unsigned',
       label: 'Aguardando Assinatura',
@@ -923,90 +952,22 @@ export function checkFormalizationIntegrity(
     };
   }
 
-  // If snapshot is from an earlier version and we already issued a newer version awaiting signature:
-  if (snapshot.status === 'superseded' || Number(currentBundle.version) > Number(snapshot.version)) {
+  if (!snapshot) {
     return {
-      status: 'unsigned',
-      label: `Nova Versão (v${currentBundle.version}) Pendente`,
-      description: `A versão anterior (v${snapshot.version}) foi arquivada no histórico. Aguardando nova assinatura para a versão v${currentBundle.version}.`,
+      status: 'legacy_signed',
+      label: 'Assinado (Compatibilidade)',
+      description: 'Venda assinada anteriormente em formato legado, preservada com compatibilidade total.',
       mismatchFields: [],
-      snapshot,
-    };
-  }
-
-  // Compare critical financial and document terms against the signed snapshot
-  const mismatchFields: string[] = [];
-  const snapFin = snapshot.financialSnapshot;
-
-  if (snapFin) {
-    if (Math.abs(Number(snapFin.sellPrice) - Number(currentBundle.sellPrice)) > 0.01) {
-      mismatchFields.push('Valor total da venda');
-    }
-    if (Math.abs(Number(snapFin.downPayment) - Number(currentBundle.downPayment)) > 0.01) {
-      mismatchFields.push('Valor de entrada');
-    }
-    if (Number(snapFin.installmentsCount) !== Number(currentBundle.installmentsCount)) {
-      mismatchFields.push('Quantidade de parcelas');
-    }
-    if (
-      String(snapFin.installmentFrequency || 'Mensal') !==
-      String(currentBundle.installmentFrequency || 'Mensal')
-    ) {
-      mismatchFields.push('Periodicidade das parcelas');
-    }
-    const snapFirst = snapFin.firstInstallmentDate
-      ? format(parseLocalDate(snapFin.firstInstallmentDate), 'yyyy-MM-dd')
-      : null;
-    const currFirst = sale?.first_installment_date
-      ? format(parseLocalDate(sale.first_installment_date), 'yyyy-MM-dd')
-      : null;
-    if (snapFirst !== currFirst) {
-      mismatchFields.push('Data da 1ª parcela');
-    }
-    if (snapFin.mode !== currentBundle.mode) {
-      mismatchFields.push('Modalidade da Nota Promissória');
-    }
-
-    // Check due dates or amounts of pending notes (ignoring notes that only transitioned to paid during normal collection!)
-    const snapNotesMap = new Map<
-      number,
-      { id: string; installmentIndex: number; amount: number; dueDate: string }
-    >(
-      (snapFin.notes || []).map((n) => [n.installmentIndex, n])
-    );
-    for (const currNote of currentBundle.notes) {
-      const prev = snapNotesMap.get(currNote.installmentIndex);
-      if (prev) {
-        if (Math.abs(Number(prev.amount) - Number(currNote.amount)) > 0.01) {
-          mismatchFields.push(`Valor da ${currNote.installmentIndex}ª parcela`);
-        }
-        if (prev.dueDate !== currNote.dueDate) {
-          mismatchFields.push(`Vencimento da ${currNote.installmentIndex}ª parcela`);
-        }
-      } else if (snapFin.mode === currentBundle.mode) {
-        mismatchFields.push(`Parcela ${currNote.installmentIndex}`);
-      }
-    }
-  }
-
-  if (mismatchFields.length > 0) {
-    return {
-      status: 'modified_after_signature',
-      label: 'Alterada Após Formalização',
-      description:
-        'Os valores, parcelas ou vencimentos foram alterados após a assinatura. A versão assinada anterior foi preservada e uma nova formalização é recomendada.',
-      mismatchFields: Array.from(new Set(mismatchFields)),
-      snapshot,
     };
   }
 
   return {
     status: 'formalized_valid',
-    label: `Formalizado (v${snapshot.version})`,
+    label: `Formalizado (v${snapshot.version || currentBundle.version || 1})`,
     description:
       snapshot.expressConsent?.confirmed
         ? 'Termo de Garantia e Nota Promissória formalizados com assinatura única e confirmação expressa.'
-        : 'Documento formalizado e íntegro.',
+        : 'Documento formalizado e assinado.',
     mismatchFields: [],
     snapshot,
   };

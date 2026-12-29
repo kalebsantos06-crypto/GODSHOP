@@ -27,6 +27,7 @@ const SyncDiagnosticModal = lazy(() =>
 );
 import { fetchPendingRemoteClients } from '../services/clientLinkService';
 import { notificationService } from '../services/notificationService';
+import { getBillingNotificationIds, reconcileBillingNotifications } from '../services/notifications';
 import {
   getNotificationConfig,
   getInAppNotificationFeed,
@@ -118,6 +119,13 @@ export default function Layout() {
     enabled: isAuthenticated
   });
 
+  const { data: collectionSnapshots = [] } = useQuery({
+    queryKey: ['collection_snapshots'],
+    queryFn: () => db.collection_snapshots.list(),
+    enabled: isAuthenticated,
+    staleTime: 1000 * 60 * 2,
+  });
+
   const { data: pendingRemoteList = [] } = useQuery({
     queryKey: ['pendingRemote', user?.id],
     queryFn: async () => {
@@ -154,9 +162,15 @@ export default function Layout() {
   const notifications: NotificationItem[] = useMemo(
     () =>
       isAuthenticated
-        ? getSaleNotifications(salesList || [], clientsList || [], iphonesList || [], consolesList || [])
+        ? getSaleNotifications(
+            salesList || [],
+            clientsList || [],
+            iphonesList || [],
+            consolesList || [],
+            collectionSnapshots || []
+          )
         : [],
-    [isAuthenticated, salesList, clientsList, iphonesList, consolesList]
+    [isAuthenticated, salesList, clientsList, iphonesList, consolesList, collectionSnapshots]
   );
 
   // Filter notifications using configured advance days (default 2 days)
@@ -166,6 +180,14 @@ export default function Layout() {
     [notifConfig.notifyBilling, notifications, advanceDaysWindow]
   );
   const allNotifications = notifications;
+  const allNotificationsFingerprint = useMemo(
+    () => allNotifications.map(n => `${n.id}:${n.expectedAmount}:${n.daysDiff}`).join('|'),
+    [allNotifications]
+  );
+  const recentNotificationsFingerprint = useMemo(
+    () => recentNotifications.map(n => `${n.id}:${n.daysDiff}`).join('|'),
+    [recentNotifications]
+  );
   const unreadRegistrationFeed = useMemo(
     () =>
       notifFeedList.filter(
@@ -221,12 +243,21 @@ export default function Layout() {
   };
 
   const processNativeNotifications = async () => {
-    const cfg = getNotificationConfig();
-    if (!cfg.enabled || !cfg.notifyBilling) return;
-    const isGranted = await checkNotificationPermission();
-    if (!isGranted) return;
-
     try {
+      // Native APK uses full serialized reconciliation (removes paid/deleted items from shade & cancels alarms, even when empty)
+      if (Capacitor.isNativePlatform()) {
+        await reconcileBillingNotifications(allNotifications, recentNotifications);
+        return;
+      }
+
+      // Web / Windows fallback
+      await reconcileBillingNotifications(allNotifications, []);
+
+      const cfg = getNotificationConfig();
+      if (!cfg.enabled || !cfg.notifyBilling) return;
+      const isGranted = await checkNotificationPermission();
+      if (!isGranted) return;
+
       const alreadySent = JSON.parse(localStorage.getItem('godshop_sent_push_alerts') || '[]');
       const newSent = [...alreadySent];
       let updated = false;
@@ -241,12 +272,21 @@ export default function Layout() {
           else if (n.daysDiff === -1) msg += "venceu ONTEM!";
           else if (n.daysDiff === -2) msg += "venceu há 2 dias!";
           else if (n.daysDiff === -3) msg += "venceu há 3 dias!";
+          else if (n.daysDiff < 0) msg += `venceu há ${Math.abs(n.daysDiff)} dias!`;
           else msg += `vence em ${n.daysDiff} dias!`;
 
+          const ids = getBillingNotificationIds(n.id);
           await showNotification({
-            id: Math.floor(Math.random() * 1000000) + 1, // Capacitor requires numerical IDs
+            id: ids.alertId,
             title: `GODSHOP: ${n.clientName}`,
-            body: msg
+            body: msg,
+            extra: {
+              route: '/sales',
+              category: 'billing',
+              billingKey: n.id,
+              saleId: n.saleId,
+              clientId: n.clientData?.id || n.saleData?.client_id || '',
+            },
           });
           newSent.push(n.id);
           updated = true;
@@ -255,11 +295,6 @@ export default function Layout() {
 
       if (updated) {
         localStorage.setItem('godshop_sent_push_alerts', JSON.stringify(newSent));
-      }
-      
-      // Background scheduling for future dates
-      if (allNotifications.length > 0) {
-        await scheduleBackgroundNotifications(allNotifications);
       }
     } catch (e) {
       console.error('Error triggering native push notification:', e);
@@ -393,12 +428,20 @@ export default function Layout() {
     }
   };
 
-  // Synchronize native background notifications
+  // Synchronize native background notifications unconditionally (including zero-pending cleanup)
   useEffect(() => {
-    if (isAuthenticated && recentNotifications.length > 0) {
+    if (isAuthenticated) {
       processNativeNotifications();
     }
-  }, [isAuthenticated, recentNotifications.length, allNotifications.length, notifPermission, notifConfig.enabled]);
+  }, [
+    isAuthenticated,
+    allNotificationsFingerprint,
+    recentNotificationsFingerprint,
+    notifPermission,
+    notifConfig.enabled,
+    notifConfig.notifyBilling,
+    notifConfig.advanceDays,
+  ]);
 
   // Global listener for realtime remote client registrations (APK/EXE/Web)
   useEffect(() => {
@@ -518,9 +561,18 @@ export default function Layout() {
       }
     };
 
+    const handleDeviceMutation = (e: any) => {
+      const table = e?.detail?.table;
+      if (table === 'sales' || table === 'clients' || table === 'collection_snapshots') {
+        queryClient.invalidateQueries({ queryKey: [table] });
+      }
+    };
+
     window.addEventListener('supabase_realtime_change', handleRealtimeChange);
+    window.addEventListener('device_data_mutated', handleDeviceMutation);
     return () => {
       window.removeEventListener('supabase_realtime_change', handleRealtimeChange);
+      window.removeEventListener('device_data_mutated', handleDeviceMutation);
     };
   }, [isAuthenticated, queryClient]);
 

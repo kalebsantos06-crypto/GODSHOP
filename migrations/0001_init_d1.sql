@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS cloud_records (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cloud_records_table ON cloud_records(table_name, deleted);
+CREATE INDEX IF NOT EXISTS idx_cloud_records_table_id_deleted ON cloud_records(table_name, id, deleted);
 CREATE INDEX IF NOT EXISTS idx_cloud_records_user ON cloud_records(table_name, user_id);
 
 CREATE TABLE IF NOT EXISTS store_settings (

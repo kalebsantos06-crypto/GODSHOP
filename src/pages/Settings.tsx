@@ -728,9 +728,15 @@ export default function Settings() {
     enabled: isAuthenticated
   });
 
+  const { data: collectionSnapshots = [] } = useQuery({
+    queryKey: ['collection_snapshots'],
+    queryFn: () => db.collection_snapshots.list(),
+    enabled: isAuthenticated
+  });
+
   // Real-time notifications for automated messaging dispatch
   const pendingNotifications = isAuthenticated 
-    ? getSaleNotifications(salesList, clientsList, iphonesList, consolesList).filter(n => n.daysDiff <= (notifConfigSummary.advanceDays ?? 2)) 
+    ? getSaleNotifications(salesList, clientsList, iphonesList, consolesList, collectionSnapshots).filter(n => n.daysDiff <= (notifConfigSummary.advanceDays ?? 2)) 
     : [];
 
   const saveAutomationSettings = async () => {
@@ -2596,7 +2602,7 @@ export default function Settings() {
                           <option value="Cache">⚡ Cache Temporário</option>
                         </select>
                         <p className="text-[10px] text-muted-foreground mt-1">
-                          No Android APK, após tocar em salvar, o sistema abrirá o seletor para você confirmar ou escolher outra pasta.
+                          No Android APK, você pode selecionar qualquer pasta do aparelho/nuvem ou abrir todos os aplicativos instalados para salvar ou enviar o backup.
                         </p>
                       </div>
                     </div>
@@ -2607,63 +2613,14 @@ export default function Settings() {
                         onClick={async () => {
                           const fileNameInput = document.getElementById('backup-filename-input') as HTMLInputElement;
                           const locationSelect = document.getElementById('backup-location-select') as HTMLSelectElement;
-                          
-                          const customFileName = fileNameInput?.value?.trim() || `backup_sistema_godshop_${new Date().toISOString().slice(0, 10)}.json`;
+
+                          const rawName = fileNameInput?.value?.trim() || `backup_sistema_godshop_${new Date().toISOString().slice(0, 10)}.json`;
+                          const customFileName = rawName.endsWith('.json') ? rawName : `${rawName}.json`;
                           const locationChoice = locationSelect?.value || 'Documents';
 
-                          // 1. If running on native Capacitor (Android APK)
-                          if (Capacitor.isNativePlatform()) {
-                            try {
-                              // Verifica permissão antes de gravar
-                              const hasPermission = await checkAndRequestStoragePermission();
-                              if (!hasPermission) return;
+                          const { saveBackupUsingNativeFolderPicker, shareBackupToAllApps } = await import('../services/nativeBackupSaver');
 
-                              let targetDir = Directory.Documents;
-                              if (locationChoice === 'ExternalStorage') targetDir = Directory.ExternalStorage || Directory.Documents;
-                              if (locationChoice === 'Cache') targetDir = Directory.Cache;
-
-
-                              await Filesystem.writeFile({
-                                path: customFileName,
-                                data: backupJsonCode,
-                                directory: targetDir,
-                                encoding: Encoding.UTF8,
-                                recursive: true
-                              });
-
-                              const fileUri = await Filesystem.getUri({
-                                path: customFileName,
-                                directory: targetDir
-                              });
-
-                              localBackupStorage.saveMetadata({
-                                id: `manual_${Date.now()}`,
-                                name: customFileName,
-                                path: customFileName,
-                                createdAt: new Date().toISOString(),
-                                sizeBytes: new Blob([backupJsonCode]).size,
-                                isAuto: false,
-                                content: backupJsonCode
-                              });
-
-                              const { Share } = await import('@capacitor/share');
-                              if (Share && fileUri?.uri) {
-                                await Share.share({
-                                  title: 'Salvar Arquivo de Backup GODSHOP',
-                                  text: 'Toque em "Salvar em Arquivos" para confirmar a pasta escolhida.',
-                                  url: fileUri.uri,
-                                  dialogTitle: 'Salvar Arquivo no Aparelho'
-                                });
-                                toast.success('Escolha "Salvar em Arquivos" para confirmar o local!');
-                                setShowBackupCodeModal(false);
-                                return;
-                              }
-                            } catch (nativeErr: any) {
-                              console.warn('Native save with location error:', nativeErr);
-                            }
-                          }
-
-                          // Register metadata for local manager
+                          // Register metadata & internal local copy
                           localBackupStorage.saveMetadata({
                             id: `manual_${Date.now()}`,
                             name: customFileName,
@@ -2674,7 +2631,66 @@ export default function Settings() {
                             content: backupJsonCode
                           });
 
-                          // 2. Browser / FileSaver fallback with custom filename
+                          let nativeFileUri: string | undefined;
+                          if (Capacitor.isNativePlatform()) {
+                            try {
+                              await checkAndRequestStoragePermission().catch(() => false);
+                              let targetDir = Directory.Documents;
+                              if (locationChoice === 'ExternalStorage') targetDir = Directory.ExternalStorage || Directory.Documents;
+                              if (locationChoice === 'Cache') targetDir = Directory.Cache;
+
+                              try {
+                                await Filesystem.writeFile({
+                                  path: customFileName,
+                                  data: backupJsonCode,
+                                  directory: targetDir,
+                                  encoding: Encoding.UTF8,
+                                  recursive: true
+                                });
+                                const uriRes = await Filesystem.getUri({ path: customFileName, directory: targetDir });
+                                nativeFileUri = uriRes?.uri;
+                              } catch {
+                                await Filesystem.writeFile({
+                                  path: customFileName,
+                                  data: backupJsonCode,
+                                  directory: Directory.Cache,
+                                  encoding: Encoding.UTF8,
+                                  recursive: true
+                                });
+                                const uriRes = await Filesystem.getUri({ path: customFileName, directory: Directory.Cache });
+                                nativeFileUri = uriRes?.uri;
+                              }
+                            } catch (prepErr) {
+                              console.warn('Could not write internal local backup copy:', prepErr);
+                            }
+                          }
+
+                          // 1. Open native Android SAF folder picker (or desktop showSaveFilePicker)
+                          const pickerResult = await saveBackupUsingNativeFolderPicker(customFileName, backupJsonCode);
+                          if (pickerResult === 'saved') {
+                            toast.success(`Backup "${customFileName}" salvo na pasta escolhida!`);
+                            setShowBackupCodeModal(false);
+                            return;
+                          }
+                          if (pickerResult === 'cancelled') {
+                            return;
+                          }
+
+                          // 2. Native Android fallback: open chooser with ALL apps (*/*)
+                          if (Capacitor.isNativePlatform() && nativeFileUri) {
+                            const shared = await shareBackupToAllApps(
+                              nativeFileUri,
+                              customFileName,
+                              'Selecionar Pasta ou Aplicativo para Salvar Backup'
+                            );
+                            if (shared) {
+                              toast.success('Seletor de aplicativos aberto!');
+                              setShowBackupCodeModal(false);
+                              return;
+                            }
+                          }
+
+                          // 3. Browser / FileSaver fallback with custom filename
                           try {
                             const blob = new Blob([backupJsonCode], { type: 'application/json' });
                             const { saveAs } = await import('file-saver');
@@ -2701,9 +2717,45 @@ export default function Settings() {
                         }}
                         className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-3 px-4 rounded-xl text-xs flex items-center justify-center gap-2 transition cursor-pointer shadow-lg"
                       >
-                        <Download className="h-4 w-4" />
-                        Confirmar e Salvar Arquivo
+                        <Folder className="h-4 w-4" />
+                        Escolher Pasta e Salvar Backup
                       </button>
+
+                      {Capacitor.isNativePlatform() && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const fileNameInput = document.getElementById('backup-filename-input') as HTMLInputElement;
+                            const rawName = fileNameInput?.value?.trim() || `backup_sistema_godshop_${new Date().toISOString().slice(0, 10)}.json`;
+                            const customFileName = rawName.endsWith('.json') ? rawName : `${rawName}.json`;
+                            try {
+                              await Filesystem.writeFile({
+                                path: customFileName,
+                                data: backupJsonCode,
+                                directory: Directory.Cache,
+                                encoding: Encoding.UTF8,
+                                recursive: true
+                              });
+                              const uriRes = await Filesystem.getUri({ path: customFileName, directory: Directory.Cache });
+                              if (uriRes?.uri) {
+                                const { shareBackupToAllApps } = await import('../services/nativeBackupSaver');
+                                await shareBackupToAllApps(
+                                  uriRes.uri,
+                                  customFileName,
+                                  'Enviar ou Salvar Backup GODSHOP'
+                                );
+                                setShowBackupCodeModal(false);
+                              }
+                            } catch (err: any) {
+                              toast.error('Erro ao abrir seletor de aplicativos: ' + (err?.message || ''));
+                            }
+                          }}
+                          className="w-full bg-primary/15 hover:bg-primary/25 text-primary border border-primary/30 font-bold py-2.5 px-4 rounded-xl text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+                        >
+                          <Share2 className="h-4 w-4" />
+                          Compartilhar / Abrir em Todos os Apps
+                        </button>
+                      )}
 
                       <button
                         type="button"

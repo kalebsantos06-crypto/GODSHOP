@@ -65,6 +65,7 @@ async function ensureD1Schema(db: D1Database) {
       PRIMARY KEY (table_name, id)
     )`,
     `CREATE INDEX IF NOT EXISTS idx_cloud_records_table ON cloud_records(table_name, deleted)`,
+    `CREATE INDEX IF NOT EXISTS idx_cloud_records_table_id_deleted ON cloud_records(table_name, id, deleted)`,
     `CREATE TABLE IF NOT EXISTS store_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
@@ -214,13 +215,22 @@ function parseTimestampMs(val: unknown): number {
   return Number.isFinite(t) ? t : 0;
 }
 
+function extractCustomPaymentNum(val: any): number {
+  if (val && typeof val === 'object') {
+    if (val.paid === false) return 0;
+    const n = Number(val.amount);
+    return Number.isFinite(n) ? n : 0;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : 0;
+}
+
 function parseCustomPaymentsObj(raw: unknown): Record<string, number> {
   if (!raw) return {};
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     const out: Record<string, number> = {};
     for (const [k, v] of Object.entries(raw as Record<string, any>)) {
-      const n = Number(v);
-      if (Number.isFinite(n)) out[k] = n;
+      out[k] = extractCustomPaymentNum(v);
     }
     return out;
   }
@@ -228,8 +238,7 @@ function parseCustomPaymentsObj(raw: unknown): Record<string, number> {
     const parsed = parseJsonSafe<Record<string, any>>(raw, {});
     const out: Record<string, number> = {};
     for (const [k, v] of Object.entries(parsed || {})) {
-      const n = Number(v);
-      if (Number.isFinite(n)) out[k] = n;
+      out[k] = extractCustomPaymentNum(v);
     }
     return out;
   }
@@ -292,10 +301,26 @@ function mergeSalesRecord(existingItem: any, item: any, now: string): any {
     merged.custom_payments = JSON.stringify(mergedCust);
   }
 
-  if (existingItem.signature_data && !item.signature_data) {
+  const hasExSig = Boolean(existingItem.signature_data && existingItem.signature_data !== '[truncated]');
+  const hasInSig = Boolean(item.signature_data && item.signature_data !== '[truncated]');
+  if (hasExSig && !hasInSig) {
     merged.signature_data = existingItem.signature_data;
-    merged.signed_at = existingItem.signed_at;
-    merged.signed_ip = existingItem.signed_ip;
+    merged.signed_at = existingItem.signed_at || item.signed_at;
+    merged.signed_ip = existingItem.signed_ip || item.signed_ip;
+  } else if (hasInSig) {
+    merged.signature_data = item.signature_data;
+    merged.signed_at = item.signed_at || existingItem.signed_at;
+    merged.signed_ip = item.signed_ip || existingItem.signed_ip;
+  } else {
+    const snapSig =
+      merged.formalization_snapshot?.signatureData ||
+      existingItem.formalization_snapshot?.signatureData ||
+      item.formalization_snapshot?.signatureData;
+    if (typeof snapSig === 'string' && snapSig.length > 10 && snapSig !== '[truncated]') {
+      merged.signature_data = snapSig;
+      merged.signed_at = merged.signed_at || merged.formalization_snapshot?.signedAt || existingItem.signed_at || item.signed_at;
+      merged.signed_ip = merged.signed_ip || merged.formalization_snapshot?.signedIp || existingItem.signed_ip || item.signed_ip;
+    }
   }
 
   if (existingItem.iphone_id && !merged.iphone_id) merged.iphone_id = existingItem.iphone_id;
@@ -315,6 +340,47 @@ function mergeSalesRecord(existingItem: any, item: any, now: string): any {
   const inInst = Math.round(Number(item.installments || 0));
   if (exInst > 1 && inInst <= 1 && !isIncomingNewer) {
     merged.installments = exInst;
+  }
+
+  merged.updated_at = (inTime >= exTime ? item.updated_at : existingItem.updated_at) || now;
+  return merged;
+}
+
+function mergePublicSalesRecord(existingItem: any, item: any, now: string): any {
+  const exTime = parseTimestampMs(existingItem.updated_at || existingItem.created_at);
+  const inTime = parseTimestampMs(item.updated_at || item.created_at);
+  const merged = inTime >= exTime ? { ...existingItem, ...item } : { ...item, ...existingItem };
+
+  const resetRequested = Boolean(item.resetActiveSignatureForNewVersion || item.sale_data?.resetActiveSignatureForNewVersion);
+  if (!resetRequested) {
+    const exSig = existingItem.signature_data && existingItem.signature_data !== '[truncated]'
+      ? existingItem.signature_data
+      : (existingItem.sale_data?.signatureInfo?.signature_data || existingItem.sale_data?.signature_data);
+    const inSig = item.signature_data && item.signature_data !== '[truncated]'
+      ? item.signature_data
+      : (item.sale_data?.signatureInfo?.signature_data || item.sale_data?.signature_data);
+
+    if (exSig && !inSig) {
+      merged.signature_data = exSig;
+      merged.signed_at = existingItem.signed_at || item.signed_at;
+      merged.signed_ip = existingItem.signed_ip || item.signed_ip;
+      merged.client_name = existingItem.client_name || item.client_name;
+    }
+
+    if (existingItem.sale_data || item.sale_data) {
+      const exSaleData = existingItem.sale_data || {};
+      const inSaleData = item.sale_data || {};
+      merged.sale_data = {
+        ...exSaleData,
+        ...inSaleData,
+        ...(exSaleData.signatureInfo && !inSaleData.signatureInfo ? { signatureInfo: exSaleData.signatureInfo } : {}),
+        ...(exSaleData.signature_data && !inSaleData.signature_data ? { signature_data: exSaleData.signature_data } : {}),
+        ...(exSaleData.formalizationSnapshot && !inSaleData.formalizationSnapshot ? { formalizationSnapshot: exSaleData.formalizationSnapshot } : {}),
+        ...(Array.isArray(exSaleData.formalizationHistory) && (!Array.isArray(inSaleData.formalizationHistory) || inSaleData.formalizationHistory.length === 0)
+          ? { formalizationHistory: exSaleData.formalizationHistory }
+          : {}),
+      };
+    }
   }
 
   merged.updated_at = (inTime >= exTime ? item.updated_at : existingItem.updated_at) || now;
@@ -689,6 +755,12 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     if (path === '/api/cloud-db/stats' && method === 'GET') {
       const data = await loadAllCloudDb(db);
+      const pubStats = await db
+        .prepare(`SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_upd FROM public_sales WHERE signature_data IS NOT NULL OR signed_at IS NOT NULL`)
+        .first<{ cnt: number; max_upd: string | null }>()
+        .catch(() => null);
+      const signedSales = (data.sales || []).filter((s: any) => Boolean(s?.signature_data || s?.signed_at)).length;
+      const pubCloudSigned = (data.public_sales || []).filter((p: any) => Boolean(p?.signature_data || p?.signed_at || p?.sale_data?.signature_data || p?.sale_data?.signatureInfo?.signature_data)).length;
       return jsonResponse(request, {
         success: true,
         stats: {
@@ -697,6 +769,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           clients: (data.clients || []).length,
           suppliers: (data.suppliers || []).length,
           sales: (data.sales || []).length,
+          signed_sales: signedSales,
+          public_sales_signed: Number(pubStats?.cnt || 0) + pubCloudSigned,
+          public_sales_updated_at: String(pubStats?.max_upd || ''),
           prices: (data.prices || []).length,
           purchases: (data.purchases || []).length,
           products: (data.products || []).length,
@@ -778,6 +853,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
               merged = { ...item, updated_at: item.updated_at || item.created_at || now };
             } else if (table === 'sales') {
               merged = mergeSalesRecord(existingItem, item, now);
+            } else if (table === 'public_sales') {
+              merged = mergePublicSalesRecord(existingItem, item, now);
             } else {
               const exTime = parseTimestampMs(existingItem.updated_at || existingItem.created_at);
               const inTime = parseTimestampMs(item.updated_at || item.created_at);
@@ -834,6 +911,38 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       if (incoming.store_settings && typeof incoming.store_settings === 'object') {
         const mergedSettings = { ...(current.store_settings || {}), ...incoming.store_settings };
+        const exClosingsRaw = current.store_settings?.godshop_annual_closings;
+        const inClosingsRaw = incoming.store_settings?.godshop_annual_closings;
+        if (exClosingsRaw || inClosingsRaw) {
+          const exObj = typeof exClosingsRaw === 'string' ? parseJsonSafe<any>(exClosingsRaw, { records: [] }) : (exClosingsRaw || { records: [] });
+          const inObj = typeof inClosingsRaw === 'string' ? parseJsonSafe<any>(inClosingsRaw, { records: [] }) : (inClosingsRaw || { records: [] });
+          const map = new Map<string, any>();
+          for (const rec of [...(Array.isArray(exObj?.records) ? exObj.records : []), ...(Array.isArray(inObj?.records) ? inObj.records : [])]) {
+            if (!rec || !rec.id) continue;
+            const prev = map.get(rec.id);
+            if (!prev) {
+              map.set(rec.id, rec);
+              continue;
+            }
+            const prevMs = parseTimestampMs(prev.updatedAt || prev.reopenedAt || prev.closedAt);
+            const curMs = parseTimestampMs(rec.updatedAt || rec.reopenedAt || rec.closedAt);
+            if (curMs >= prevMs) {
+              map.set(rec.id, rec);
+            }
+          }
+          const records = Array.from(map.values()).sort(
+            (a, b) => parseTimestampMs(b.closedAt || b.updatedAt) - parseTimestampMs(a.closedAt || a.updatedAt)
+          );
+          const maxMs = Math.max(
+            parseTimestampMs(exObj?.updatedAt),
+            parseTimestampMs(inObj?.updatedAt),
+            ...records.map((r) => parseTimestampMs(r.updatedAt || r.closedAt))
+          );
+          mergedSettings.godshop_annual_closings = JSON.stringify({
+            records,
+            updatedAt: maxMs > 0 ? new Date(maxMs).toISOString() : now,
+          });
+        }
         batchStmts.push(
           db
             .prepare(
@@ -884,6 +993,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           merged = { ...item, updated_at: item.updated_at || now };
         } else if (table === 'sales') {
           merged = mergeSalesRecord(existingObj, { ...item, updated_at: item.updated_at || now }, now);
+        } else if (table === 'public_sales') {
+          merged = mergePublicSalesRecord(existingObj, { ...item, updated_at: item.updated_at || now }, now);
         } else {
           const exTime = parseTimestampMs(existingObj.updated_at || existingObj.created_at);
           const inTime = parseTimestampMs(item.updated_at || now);
@@ -928,6 +1039,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           ? stampedPatch
           : table === 'sales'
           ? mergeSalesRecord(existingObj, stampedPatch, now)
+          : table === 'public_sales'
+          ? mergePublicSalesRecord(existingObj, stampedPatch, now)
           : { ...existingObj, ...stampedPatch, updated_at: stampedPatch.updated_at };
         await db
           .prepare(
@@ -1081,6 +1194,43 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     // --- PUBLIC SALES & SIGNATURES ---
+    if (path === '/api/public-sales' && method === 'GET') {
+      const signedOnly = url.searchParams.get('signed') === '1';
+      const byId = new Map<string, any>();
+      const rowsRes = await db
+        .prepare(
+          signedOnly
+            ? `SELECT * FROM public_sales WHERE signature_data IS NOT NULL OR signed_at IS NOT NULL`
+            : `SELECT * FROM public_sales`
+        )
+        .all<any>();
+      for (const row of rowsRes.results || []) {
+        const parsed = parseJsonSafe<Record<string, any>>(row.sale_data, {});
+        byId.set(row.id, {
+          ...parsed,
+          id: row.id,
+          signature_data: row.signature_data || parsed.signature_data,
+          signed_at: row.signed_at || parsed.signed_at,
+          signed_ip: row.signed_ip || parsed.signed_ip,
+          client_name: row.client_name || parsed.client_name,
+          updated_at: row.updated_at || parsed.updated_at,
+        });
+      }
+      const cloudPubRes = await db
+        .prepare(`SELECT id, data, updated_at FROM cloud_records WHERE table_name = 'public_sales' AND deleted = 0`)
+        .all<{ id: string; data: string; updated_at: string }>();
+      for (const crow of cloudPubRes.results || []) {
+        const parsed = parseJsonSafe<Record<string, any>>(crow.data, {});
+        const sigData = parsed.signature_data || parsed.sale_data?.signatureInfo?.signature_data || parsed.sale_data?.signature_data;
+        const sigAt = parsed.signed_at || parsed.sale_data?.signatureInfo?.signed_at || parsed.sale_data?.signed_at;
+        if (signedOnly && !sigData && !sigAt) continue;
+        if (!byId.has(crow.id) || (!byId.get(crow.id)?.signature_data && sigData)) {
+          byId.set(crow.id, { ...parsed, id: crow.id, signature_data: sigData, signed_at: sigAt, updated_at: crow.updated_at });
+        }
+      }
+      return jsonResponse(request, { success: true, data: Array.from(byId.values()) });
+    }
+
     if (path === '/api/public-sales' && method === 'POST') {
       const body = await safeJsonBody(request);
       const id = body.id;
@@ -1090,23 +1240,37 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         .prepare(`SELECT * FROM public_sales WHERE id = ?`)
         .bind(id)
         .first<any>();
-      const existingSaleData = parseJsonSafe(existing?.sale_data, {});
-      const mergedData = { ...existingSaleData, ...body };
+      const existingSaleData = parseJsonSafe<Record<string, any>>(existing?.sale_data, {});
+      const resetSig = Boolean(body.resetActiveSignatureForNewVersion);
+      const mergedData: Record<string, any> = {
+        ...existingSaleData,
+        ...body,
+        ...(!resetSig && existingSaleData.signatureInfo && !body.signatureInfo ? { signatureInfo: existingSaleData.signatureInfo } : {}),
+        ...(!resetSig && existingSaleData.formalizationSnapshot && !body.formalizationSnapshot ? { formalizationSnapshot: existingSaleData.formalizationSnapshot } : {}),
+        ...(!resetSig && Array.isArray(existingSaleData.formalizationHistory) && (!Array.isArray(body.formalizationHistory) || body.formalizationHistory.length === 0) ? { formalizationHistory: existingSaleData.formalizationHistory } : {}),
+      };
+      if (resetSig) {
+        delete mergedData.signature_data;
+        delete mergedData.signed_at;
+        delete mergedData.signed_ip;
+        delete mergedData.signatureInfo;
+        if (mergedData.sale) {
+          delete mergedData.sale.signature_data;
+          delete mergedData.sale.signed_at;
+          delete mergedData.sale.signed_ip;
+        }
+      }
+      const nextSigData = resetSig ? null : (mergedData.signature_data || existing?.signature_data || null);
+      const nextSigAt = resetSig ? null : (mergedData.signed_at || existing?.signed_at || null);
+      const nextSigIp = resetSig ? null : (mergedData.signed_ip || existing?.signed_ip || null);
+      const nextClientName = resetSig ? (body.client?.name || existing?.client_name || null) : (mergedData.client_name || mergedData.client?.name || existing?.client_name || null);
       await db
         .prepare(
           `INSERT INTO public_sales (id, sale_data, signature_data, signed_at, signed_ip, client_name, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET sale_data = excluded.sale_data, signature_data = COALESCE(excluded.signature_data, public_sales.signature_data), signed_at = COALESCE(excluded.signed_at, public_sales.signed_at), signed_ip = COALESCE(excluded.signed_ip, public_sales.signed_ip), client_name = COALESCE(excluded.client_name, public_sales.client_name), updated_at = excluded.updated_at`
+           ON CONFLICT(id) DO UPDATE SET sale_data = excluded.sale_data, signature_data = excluded.signature_data, signed_at = excluded.signed_at, signed_ip = excluded.signed_ip, client_name = excluded.client_name, updated_at = excluded.updated_at`
         )
-        .bind(
-          id,
-          JSON.stringify(mergedData),
-          mergedData.signature_data || existing?.signature_data || null,
-          mergedData.signed_at || existing?.signed_at || null,
-          mergedData.signed_ip || existing?.signed_ip || null,
-          mergedData.client_name || mergedData.client?.name || existing?.client_name || null,
-          now
-        )
+        .bind(id, JSON.stringify(mergedData), nextSigData, nextSigAt, nextSigIp, nextClientName, now)
         .run();
       return jsonResponse(request, { success: true, id });
     }
@@ -1147,11 +1311,28 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!body.signature_data) {
         return jsonResponse(request, { error: 'A assinatura em desenho é obrigatória.' }, 400);
       }
-      const row = await db.prepare(`SELECT * FROM public_sales WHERE id = ?`).bind(id).first<any>();
+      let row = await db.prepare(`SELECT * FROM public_sales WHERE id = ?`).bind(id).first<any>();
+      let data: Record<string, any> = row ? parseJsonSafe<Record<string, any>>(row.sale_data, {}) : {};
       if (!row) {
-        return jsonResponse(request, { error: 'Documento de garantia não localizado.' }, 404);
+        const cloudPubRec = await db
+          .prepare(`SELECT data FROM cloud_records WHERE table_name = 'public_sales' AND id = ? AND deleted = 0`)
+          .bind(id)
+          .first<{ data: string }>();
+        if (cloudPubRec) {
+          const parsedCloudPub = parseJsonSafe<Record<string, any>>(cloudPubRec.data, {});
+          data = parsedCloudPub.sale_data ? { ...parsedCloudPub.sale_data, ...parsedCloudPub } : parsedCloudPub;
+        } else {
+          const fallbackSaleRec = await db
+            .prepare(`SELECT data FROM cloud_records WHERE table_name = 'sales' AND id = ? AND deleted = 0`)
+            .bind(id)
+            .first<{ data: string }>();
+          if (!fallbackSaleRec) {
+            return jsonResponse(request, { error: 'Documento de garantia não localizado.' }, 404);
+          }
+          const parsedSale = parseJsonSafe<Record<string, any>>(fallbackSaleRec.data, {});
+          data = { id, sale: parsedSale, client: { id: parsedSale.client_id, name: parsedSale.client_name || body.client_name } };
+        }
       }
-      const data = parseJsonSafe<Record<string, any>>(row.sale_data, {});
       const cleanIp = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'IP desconhecido';
       const signedAt = body.formalization_snapshot?.signedAt || new Date().toISOString();
       const validPhoto = sanitizeSafeImageDataUrl(body.client_photo || data.client_photo || data.client?.foto_cliente_url);
@@ -1177,29 +1358,60 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const now = new Date().toISOString();
       await db
         .prepare(
-          `UPDATE public_sales SET sale_data = ?, signature_data = ?, signed_at = ?, signed_ip = ?, client_name = ?, updated_at = ? WHERE id = ?`
+          `INSERT INTO public_sales (id, sale_data, signature_data, signed_at, signed_ip, client_name, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET sale_data = excluded.sale_data, signature_data = excluded.signature_data, signed_at = excluded.signed_at, signed_ip = excluded.signed_ip, client_name = excluded.client_name, updated_at = excluded.updated_at`
         )
-        .bind(JSON.stringify(data), data.signature_data, signedAt, cleanIp, data.client_name, now, id)
+        .bind(id, JSON.stringify(data), data.signature_data, signedAt, cleanIp, data.client_name, now)
         .run();
 
-      // Update sales record if exists
+      // Mirror signed public_sales record into cloud_records so supabase.from("public_sales") also has it immediately
+      const cloudPubPayload = {
+        id,
+        signature_data: data.signature_data,
+        signed_at: signedAt,
+        signed_ip: cleanIp,
+        client_name: data.client_name,
+        ...(validPhoto ? { client_photo: validPhoto, client_photo_captured_at: data.client_photo_captured_at } : {}),
+        sale_data: { ...data, signatureInfo: { signature_data: data.signature_data, signed_at: signedAt, signed_ip: cleanIp, client_name: data.client_name, client_photo: data.client_photo || null, client_photo_captured_at: data.client_photo_captured_at || null } },
+        updated_at: now,
+      };
+      await db
+        .prepare(
+          `INSERT INTO cloud_records (table_name, id, user_id, data, updated_at, deleted)
+           VALUES ('public_sales', ?, '', ?, ?, 0)
+           ON CONFLICT(table_name, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at, deleted = 0`
+        )
+        .bind(id, JSON.stringify(cloudPubPayload), now)
+        .run();
+
+      // Update sales record (or create/heal from data.sale if missing in cloud_records)
       const saleRec = await db
         .prepare(`SELECT data FROM cloud_records WHERE table_name = 'sales' AND id = ? AND deleted = 0`)
         .bind(id)
         .first<{ data: string }>();
-      if (saleRec) {
-        const sObj = parseJsonSafe<Record<string, any>>(saleRec.data, {});
+      const baseSaleObj = saleRec ? parseJsonSafe<Record<string, any>>(saleRec.data, {}) : (data.sale && typeof data.sale === 'object' ? data.sale : null);
+      if (baseSaleObj) {
         const updatedSale = {
-          ...sObj,
+          ...baseSaleObj,
+          id,
           signature_data: data.signature_data,
           signed_at: signedAt,
           signed_ip: cleanIp,
+          client_name: data.client_name || baseSaleObj.client_name,
           ...(validPhoto ? { client_photo: validPhoto, client_photo_captured_at: data.client_photo_captured_at } : {}),
+          ...(data.formalizationSnapshot ? { formalization_snapshot: data.formalizationSnapshot } : {}),
+          ...(data.formalizationHistory ? { formalization_history: data.formalizationHistory } : {}),
+          ...(data.documentVersion ? { document_version: data.documentVersion } : {}),
           updated_at: now,
         };
         await db
-          .prepare(`UPDATE cloud_records SET data = ?, updated_at = ? WHERE table_name = 'sales' AND id = ?`)
-          .bind(JSON.stringify(updatedSale), now, id)
+          .prepare(
+            `INSERT INTO cloud_records (table_name, id, user_id, data, updated_at, deleted)
+             VALUES ('sales', ?, ?, ?, ?, 0)
+             ON CONFLICT(table_name, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at, deleted = 0`
+          )
+          .bind(id, String(updatedSale.user_id || ''), JSON.stringify(updatedSale), now)
           .run();
       }
 

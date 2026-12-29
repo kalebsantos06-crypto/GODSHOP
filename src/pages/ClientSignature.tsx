@@ -3,6 +3,9 @@ import { useParams } from 'react-router-dom';
 import { ShieldCheck, PenTool, RotateCcw, FileText, Smartphone, Calendar, DollarSign, MapPin, User, Check, RefreshCw, X, CheckCircle2, Download, Printer, ChevronDown, ChevronUp, Lock, Camera } from 'lucide-react';
 import { toast } from 'sonner';
 import { supabase } from '../lib/supabase';
+import { getCloudTargetBases } from '../services/db';
+import { broadcastLocalChange } from '../services/realtime';
+import { invalidateReadCache } from '../services/smartCache';
 import SignatureDisplay, { extractSignatureMetadata } from '../components/SignatureDisplay';
 import ClientPhotoCapture from '../components/ClientPhotoCapture';
 import PromissoryNoteDocument from '../components/PromissoryNoteDocument';
@@ -96,47 +99,53 @@ export default function ClientSignature({ id: propId }: { id?: string }) {
   const fetchContract = async () => {
     setLoading(true);
     
-    // 1. Try Express server API first (which unifies local database and Supabase)
+    // 1. Try Express/D1 server API across all configured bases first
     try {
-      const response = await fetch(`/api/public-sales/${id}?t=${Date.now()}`);
-      if (response.ok) {
-        const json = await response.json();
-        if (json) {
-          setData(json);
-          if (json.client?.name || json.client_name) {
-            setFullName(json.client_name || json.client?.name || '');
-          }
-          if (json.witness1_name) setWitness1Name(json.witness1_name);
-          if (json.witness1_cpf) setWitness1Cpf(json.witness1_cpf);
-          if (json.witness2_name) setWitness2Name(json.witness2_name);
-          if (json.witness2_cpf) setWitness2Cpf(json.witness2_cpf);
+      const apiBases = Array.from(new Set(['', ...getCloudTargetBases()]));
+      for (const base of apiBases) {
+        try {
+          const url = base ? `${base}/api/public-sales/${id}?t=${Date.now()}` : `/api/public-sales/${id}?t=${Date.now()}`;
+          const response = await fetch(url, { cache: 'no-store' });
+          if (response.ok) {
+            const json = await response.json();
+            if (json) {
+              setData(json);
+              if (json.client?.name || json.client_name) {
+                setFullName(json.client_name || json.client?.name || '');
+              }
+              if (json.witness1_name) setWitness1Name(json.witness1_name);
+              if (json.witness1_cpf) setWitness1Cpf(json.witness1_cpf);
+              if (json.witness2_name) setWitness2Name(json.witness2_name);
+              if (json.witness2_cpf) setWitness2Cpf(json.witness2_cpf);
 
-          const sigMeta = extractSignatureMetadata(json.signature_data || json.sale?.signature_data);
-          const loadedPhoto =
-            json.client_photo ||
-            json.signatureInfo?.client_photo ||
-            json.sale?.client_photo ||
-            json.formalizationSnapshot?.client_photo ||
-            json.client?.foto_cliente_url ||
-            sigMeta.clientPhoto ||
-            '';
-          const loadedPhotoAt =
-            json.client_photo_captured_at ||
-            json.signatureInfo?.client_photo_captured_at ||
-            json.sale?.client_photo_captured_at ||
-            json.formalizationSnapshot?.client_photo_captured_at ||
-            json.client?.foto_cliente_capturada_em ||
-            sigMeta.clientPhotoCapturedAt ||
-            undefined;
-          if (loadedPhoto) {
-            setClientPhoto(loadedPhoto);
-            setClientPhotoCapturedAt(loadedPhotoAt);
-            setPhotoFromRegistration(Boolean(json.client?.foto_cliente_url && loadedPhoto === json.client.foto_cliente_url));
-          }
+              const sigMeta = extractSignatureMetadata(json.signature_data || json.sale?.signature_data);
+              const loadedPhoto =
+                json.client_photo ||
+                json.signatureInfo?.client_photo ||
+                json.sale?.client_photo ||
+                json.formalizationSnapshot?.client_photo ||
+                json.client?.foto_cliente_url ||
+                sigMeta.clientPhoto ||
+                '';
+              const loadedPhotoAt =
+                json.client_photo_captured_at ||
+                json.signatureInfo?.client_photo_captured_at ||
+                json.sale?.client_photo_captured_at ||
+                json.formalizationSnapshot?.client_photo_captured_at ||
+                json.client?.foto_cliente_capturada_em ||
+                sigMeta.clientPhotoCapturedAt ||
+                undefined;
+              if (loadedPhoto) {
+                setClientPhoto(loadedPhoto);
+                setClientPhotoCapturedAt(loadedPhotoAt);
+                setPhotoFromRegistration(Boolean(json.client?.foto_cliente_url && loadedPhoto === json.client.foto_cliente_url));
+              }
 
-          setLoading(false);
-          return;
-        }
+              setLoading(false);
+              return;
+            }
+          }
+        } catch {}
       }
     } catch (err: any) {
       console.warn('Server API fetchContract failed, trying Supabase fallback:', err);
@@ -738,48 +747,64 @@ export default function ClientSignature({ id: propId }: { id?: string }) {
         console.warn('Supabase signature update exception, falling back to local Express server:', supaErr);
       }
 
-      // 2. Redundant sync to Express server API (works when Node is present, safely ignored on static Cloudflare Pages / APK)
-      try {
-        const response = await fetch(`/api/public-sales/${id}/sign`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            signature_data,
-            client_name: fullName,
-            client_photo: clientPhoto,
-            client_photo_captured_at: effectivePhotoCapturedAt,
-            witness1_name: witness1Name,
-            witness1_cpf: witness1Cpf,
-            witness1_signature,
-            witness2_name: witness2Name,
-            witness2_cpf: witness2Cpf,
-            witness2_signature,
-            formalization_snapshot: formalizationRecord,
-            express_consent: formalizationRecord?.expressConsent,
-            document_version: formalizationRecord?.version || 1,
-          })
-        });
+      // 2. Redundant sync to Express/D1 /api/public-sales/:id/sign across all configured bases
+      const signPayload = JSON.stringify({
+        signature_data,
+        client_name: fullName,
+        client_photo: clientPhoto,
+        client_photo_captured_at: effectivePhotoCapturedAt,
+        witness1_name: witness1Name,
+        witness1_cpf: witness1Cpf,
+        witness1_signature,
+        witness2_name: witness2Name,
+        witness2_cpf: witness2Cpf,
+        witness2_signature,
+        formalization_snapshot: formalizationRecord,
+        express_consent: formalizationRecord?.expressConsent,
+        document_version: formalizationRecord?.version || 1,
+      });
 
-        if (response.ok) {
-          const result = await response.json();
-          setData(result.data);
-          if (!supabaseSuccess) {
-            toast.success(
-              currentBundle?.hasPromissory
-                ? 'Termo de Garantia, Foto e Nota Promissória assinados e vinculados com sucesso!'
-                : 'Termo e Foto vinculados com sucesso!',
-              { id: toastId }
-            );
-          }
-        } else if (!supabaseSuccess) {
-          throw new Error('Falha ao registrar assinatura no servidor.');
-        }
-      } catch (expErr: any) {
+      const bases = Array.from(new Set(['', ...getCloudTargetBases()]));
+      let anyEndpointOk = false;
+      let latestServerData: any = null;
+
+      await Promise.all(
+        bases.map(async (base) => {
+          try {
+            const url = base ? `${base}/api/public-sales/${id}/sign` : `/api/public-sales/${id}/sign`;
+            const response = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: signPayload,
+            });
+            if (response.ok) {
+              anyEndpointOk = true;
+              const result = await response.json().catch(() => null);
+              if (result?.data && !latestServerData) {
+                latestServerData = result.data;
+              }
+            }
+          } catch {}
+        })
+      );
+
+      if (latestServerData) {
+        setData(latestServerData);
+      }
+      if (anyEndpointOk || supabaseSuccess) {
+        invalidateReadCache('sales');
+        invalidateReadCache('public_sales');
+        broadcastLocalChange('sales');
         if (!supabaseSuccess) {
-          throw expErr;
+          toast.success(
+            currentBundle?.hasPromissory
+              ? 'Termo de Garantia, Foto e Nota Promissória assinados e vinculados com sucesso!'
+              : 'Termo e Foto vinculados com sucesso!',
+            { id: toastId }
+          );
         }
+      } else {
+        throw new Error('Falha ao registrar assinatura no servidor.');
       }
     } catch (err: any) {
       console.error(err);
@@ -852,11 +877,7 @@ export default function ClientSignature({ id: propId }: { id?: string }) {
     isSigned
   );
 
-  const rawDisplayBundle =
-    integrity.status === 'formalized_valid' && data.formalizationSnapshot?.bundleSnapshot
-      ? data.formalizationSnapshot.bundleSnapshot
-      : liveBundle;
-  const displayBundle = syncBundleWithSalePayments(rawDisplayBundle, sale || { id: data.id });
+  const displayBundle = syncBundleWithSalePayments(liveBundle, sale || { id: data.id });
 
   const handleDownloadClientPromissoryPDF = async () => {
     if (!promissoryPrintRef.current) return;

@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase';
 import { Client, Supplier, iPhone, Console, Sale, PriceTableItem } from '../types';
 import { validateAndParseBackup, BackupValidationResult } from './backupValidator';
 import { compressBase64Image, safeSaveStoreSetting, safeSetLocalStorage } from '../utils/imageStorageUtils';
+import { ANNUAL_CLOSINGS_STORAGE_KEY, mergeAnnualClosingsStates } from './annualClosingService';
 
 export interface BackupData {
   version: number;
@@ -65,6 +66,7 @@ const STORE_SETTINGS_KEYS = [
   'auto_pix_info',
   'godshop_billing_config',
   'godshop_billing_templates',
+  'godshop_annual_closings',
   'app_theme',
   'app_logo',
   'app_background'
@@ -193,6 +195,14 @@ export const backupService = {
         for (const [key, val] of Object.entries(data.store_settings)) {
           if (STORE_SETTINGS_KEYS.includes(key) && val !== undefined && val !== null) {
             try {
+              if (key === ANNUAL_CLOSINGS_STORAGE_KEY) {
+                const mergedClosings = mergeAnnualClosingsStates(localStorage.getItem(key), val);
+                await safeSaveStoreSetting(key, JSON.stringify(mergedClosings));
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('annual_closings_updated', { detail: mergedClosings }));
+                }
+                continue;
+              }
               const saved = await safeSaveStoreSetting(key, val);
               if (!saved && (key === 'app_logo' || key === 'app_background')) {
                 details.push(`⚠️ A imagem de '${key}' excedeu a cota de armazenamento local e foi ignorada para não bloquear a restauração.`);

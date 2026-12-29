@@ -21,6 +21,8 @@ import {
   FileText,
   Layers,
   Calendar,
+  ChevronDown,
+  ChevronRight,
   X,
 } from 'lucide-react';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
@@ -41,19 +43,24 @@ import { toast } from 'sonner';
 import { db } from '../services/db';
 import { formatBRL } from '../lib/formatCurrency';
 import {
-  calculateReceivablesSummary,
   getSaleClient,
   getSaleReceivedCents,
   getCalculatedInstallments,
+  isSaleClientDeleted,
   fromCents,
   toCents,
   parseLocalDate,
   safeFormatDate,
 } from '../lib/dateUtils';
+import {
+  filterSalesForActiveCycle,
+  getLatestActiveClosing,
+  loadAnnualClosingsState,
+} from '../services/annualClosingService';
 import { cn } from '../lib/utils';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import LoadingScreen from '../components/LoadingScreen';
-import type { AccessorySale, GiftDispatch, GiftPurchase } from '../types';
+import type { AccessorySale, AnnualClosingsState, GiftDispatch, GiftPurchase } from '../types';
 
 type PeriodFilter = 'all' | 'today' | 'this_month' | '30d' | '90d' | 'this_year';
 type CategoryFilter = 'all' | 'iphone' | 'console' | 'product';
@@ -88,6 +95,8 @@ export default function ProfitManagement() {
   const queryClient = useQueryClient();
 
   const [period, setPeriod] = useState<PeriodFilter>('all');
+  const [cycleMode, setCycleMode] = useState<'cycle' | 'geral'>('cycle');
+  const [annualClosingsState, setAnnualClosingsState] = useState<AnnualClosingsState>(() => loadAnnualClosingsState());
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
@@ -97,8 +106,16 @@ export default function ProfitManagement() {
   const [isSyncing, setIsSyncing] = useState(false);
 
   useEffect(() => {
+    const handleAnnualClosingsUpdate = (e: any) => {
+      setAnnualClosingsState(e?.detail?.records ? e.detail : loadAnnualClosingsState());
+    };
+    window.addEventListener('annual_closings_updated', handleAnnualClosingsUpdate);
+    return () => window.removeEventListener('annual_closings_updated', handleAnnualClosingsUpdate);
+  }, []);
+
+  useEffect(() => {
     setVisibleLimit(50);
-  }, [period, categoryFilter, statusFilter, debouncedSearchTerm, sortBy]);
+  }, [period, cycleMode, categoryFilter, statusFilter, debouncedSearchTerm, sortBy]);
 
   const [monthlyGoal, setMonthlyGoal] = useState<number>(() => {
     try {
@@ -111,6 +128,7 @@ export default function ProfitManagement() {
   const [isEditingGoal, setIsEditingGoal] = useState(false);
   const [goalInput, setGoalInput] = useState<string>(() => String(monthlyGoal));
   const [isMonthlyModalOpen, setIsMonthlyModalOpen] = useState(false);
+  const [expandedMonthKey, setExpandedMonthKey] = useState<string | null>(null);
 
   const { data: sales = [], isLoading: loadingSales, refetch: refetchSales } = useQuery({
     queryKey: ['sales'],
@@ -159,6 +177,31 @@ export default function ProfitManagement() {
     queryFn: () => db.gift_purchases.list(),
     staleTime: 1000 * 60 * 5,
   });
+
+  const { data: collectionSnapshots = [], refetch: refetchSnapshots } = useQuery({
+    queryKey: ['collection_snapshots'],
+    queryFn: () => db.collection_snapshots.list(),
+    staleTime: 1000 * 60 * 2,
+  });
+
+  const latestClosing = useMemo(
+    () => getLatestActiveClosing(annualClosingsState),
+    [annualClosingsState]
+  );
+
+  const isRecordAfterLatestClosing = (record: any): boolean => {
+    if (!latestClosing) return true;
+    const closedMs = new Date(latestClosing.closedAt || latestClosing.periodEnd || 0).getTime();
+    if (!Number.isFinite(closedMs) || closedMs <= 0) return true;
+    const createdMs = record?.created_at ? new Date(record.created_at).getTime() : 0;
+    if (createdMs > 0) return createdMs > closedMs;
+    const dateVal = record?.sale_date || record?.dispatch_date || record?.purchase_date;
+    if (dateVal) {
+      const isoDay = String(dateVal).slice(0, 10);
+      return isoDay > String(latestClosing.periodEnd || '').slice(0, 10);
+    }
+    return true;
+  };
 
   const isDateInPeriod = (dateValue: string | Date | undefined, activePeriod: PeriodFilter): boolean => {
     if (activePeriod === 'all') return true;
@@ -246,10 +289,17 @@ export default function ProfitManagement() {
 
         const sellPriceCents = toCents(sellPrice);
         const profitCents = toCents(profit);
-        const receivedCents = getSaleReceivedCents(sale);
-        const remainingGrossCents = Math.max(0, sellPriceCents - receivedCents);
         const installments = Math.max(1, Math.round(Number(sale.installments) || 1));
-        const installmentsPaid = Math.max(0, Math.round(Number(sale.installments_paid) || 0));
+        const calculatedList =
+          installments > 1 ? getCalculatedInstallments(sale, undefined, collectionSnapshots) : [];
+        const receivedCents = getSaleReceivedCents(sale, collectionSnapshots);
+        const remainingGrossCents = Math.max(0, sellPriceCents - receivedCents);
+        const installmentsPaid =
+          installments > 1
+            ? calculatedList.filter((i) => i.status === 'fully_paid').length
+            : sellPriceCents > 0
+              ? 1
+              : 0;
 
         let pendingProfitCents = 0;
         if (installments > 1 && sellPriceCents > 0 && remainingGrossCents > 0) {
@@ -280,11 +330,24 @@ export default function ProfitManagement() {
           installmentsPaid,
         };
       });
-  }, [sales, clients, iphones, consoles, products]);
+  }, [sales, clients, iphones, consoles, products, collectionSnapshots]);
+
+  const activeCycleSaleIds = useMemo(
+    () => new Set(filterSalesForActiveCycle(sales, annualClosingsState).map((s: any) => String(s?.id || ''))),
+    [sales, annualClosingsState]
+  );
+
+  const scopedEnrichedSales = useMemo(
+    () =>
+      cycleMode === 'geral'
+        ? enrichedSales
+        : enrichedSales.filter((row) => activeCycleSaleIds.has(String(row.sale?.id || ''))),
+    [enrichedSales, cycleMode, activeCycleSaleIds]
+  );
 
   const filteredRows = useMemo(() => {
     const query = debouncedSearchTerm.trim().toLowerCase();
-    const filtered = enrichedSales.filter((row) => {
+    const filtered = scopedEnrichedSales.filter((row) => {
       if (!isDateInPeriod(row.saleDate, period)) return false;
       if (categoryFilter !== 'all' && row.category !== categoryFilter) return false;
       if (statusFilter === 'settled' && !row.isSettled) return false;
@@ -311,31 +374,57 @@ export default function ProfitManagement() {
           return b.saleDate.getTime() - a.saleDate.getTime();
       }
     });
-  }, [enrichedSales, period, categoryFilter, statusFilter, debouncedSearchTerm, sortBy]);
+  }, [scopedEnrichedSales, period, categoryFilter, statusFilter, debouncedSearchTerm, sortBy]);
 
   const visibleRows = useMemo(
     () => filteredRows.slice(0, visibleLimit),
     [filteredRows, visibleLimit]
   );
 
+  const scopedAccessorySales = useMemo(
+    () => (cycleMode === 'geral' ? accessorySales || [] : (accessorySales || []).filter(isRecordAfterLatestClosing)),
+    [accessorySales, cycleMode, latestClosing]
+  );
+
   const filteredAccessorySales = useMemo(
-    () => (accessorySales || []).filter((a) => isDateInPeriod(a.sale_date || a.created_at, period)),
-    [accessorySales, period]
+    () => scopedAccessorySales.filter((a) => isDateInPeriod(a.sale_date || a.created_at, period)),
+    [scopedAccessorySales, period]
   );
 
   const filteredGiftDispatches = useMemo(
-    () => (giftDispatches || []).filter((g) => isDateInPeriod(g.dispatch_date || g.created_at, period)),
-    [giftDispatches, period]
+    () =>
+      (giftDispatches || [])
+        .filter((g) => (cycleMode === 'geral' ? true : isRecordAfterLatestClosing(g)))
+        .filter((g) => isDateInPeriod(g.dispatch_date || g.created_at, period)),
+    [giftDispatches, cycleMode, latestClosing, period]
   );
 
   const filteredGiftPurchases = useMemo(
-    () => (giftPurchases || []).filter((g) => isDateInPeriod(g.purchase_date || g.created_at, period)),
-    [giftPurchases, period]
+    () =>
+      (giftPurchases || [])
+        .filter((g) => (cycleMode === 'geral' ? true : isRecordAfterLatestClosing(g)))
+        .filter((g) => isDateInPeriod(g.purchase_date || g.created_at, period)),
+    [giftPurchases, cycleMode, latestClosing, period]
   );
+
+  // All-time pending receivables stay visible even after an annual closing
+  const allTimePendingReceivables = useMemo(() => {
+    let remainingBalanceCents = 0;
+    let pendingProfitCents = 0;
+    for (const r of enrichedSales) {
+      remainingBalanceCents += Math.max(0, toCents(r.pendingAmount));
+      pendingProfitCents += Math.max(0, toCents(r.pendingProfit));
+    }
+    return {
+      totalRemainingBalance: fromCents(remainingBalanceCents),
+      totalPendingProfit: fromCents(pendingProfitCents),
+    };
+  }, [enrichedSales]);
 
   const summary = useMemo(() => {
     let totalRevenueCents = 0;
     let totalReceivedCents = 0;
+    let totalRemainingBalanceCents = 0;
     let totalProfitCents = 0;
     let totalPendingProfitCents = 0;
     let salesCost = 0;
@@ -349,6 +438,7 @@ export default function ProfitManagement() {
 
       totalRevenueCents += sellPriceCents;
       totalReceivedCents += receivedCents;
+      totalRemainingBalanceCents += remainingGrossCents;
       totalProfitCents += profitCents;
       if (r.installments > 1 && sellPriceCents > 0 && remainingGrossCents > 0) {
         const clampedRemaining = Math.min(sellPriceCents, remainingGrossCents);
@@ -361,7 +451,7 @@ export default function ProfitManagement() {
     const receivables = {
       totalRevenue: fromCents(totalRevenueCents),
       totalReceived: fromCents(totalReceivedCents),
-      totalRemainingBalance: fromCents(Math.max(0, totalRevenueCents - totalReceivedCents)),
+      totalRemainingBalance: fromCents(totalRemainingBalanceCents),
       totalProfit: fromCents(totalProfitCents),
       totalReceivedProfit: fromCents(totalProfitCents - totalPendingProfitCents),
       totalPendingProfit: fromCents(totalPendingProfitCents),
@@ -381,13 +471,21 @@ export default function ProfitManagement() {
     const totalCost = salesCost + accessoryCost;
     const totalProfit = receivables.totalProfit + accessoryProfit;
     const totalReceivedProfit = receivables.totalReceivedProfit + accessoryProfit;
-    const totalPendingProfit = receivables.totalPendingProfit;
+    const totalPendingProfit =
+      cycleMode === 'cycle' && period === 'all' && categoryFilter === 'all' && statusFilter === 'all' && !debouncedSearchTerm.trim()
+        ? allTimePendingReceivables.totalPendingProfit
+        : receivables.totalPendingProfit;
+    const displayedRemainingBalance =
+      cycleMode === 'cycle' && period === 'all' && categoryFilter === 'all' && statusFilter === 'all' && !debouncedSearchTerm.trim()
+        ? allTimePendingReceivables.totalRemainingBalance
+        : receivables.totalRemainingBalance;
     const netProfitAfterGifts = totalProfit - giftDispatchCost;
     const avgMarginPct = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : 0;
     const roiPct = totalCost > 0 ? (totalProfit / totalCost) * 100 : 0;
 
     return {
       ...receivables,
+      totalRemainingBalance: displayedRemainingBalance,
       salesCost,
       accessoryRevenue,
       accessoryProfit,
@@ -404,7 +502,18 @@ export default function ProfitManagement() {
       roiPct,
       missingCostCount,
     };
-  }, [filteredRows, filteredAccessorySales, filteredGiftDispatches, filteredGiftPurchases]);
+  }, [
+    filteredRows,
+    filteredAccessorySales,
+    filteredGiftDispatches,
+    filteredGiftPurchases,
+    cycleMode,
+    period,
+    categoryFilter,
+    statusFilter,
+    debouncedSearchTerm,
+    allTimePendingReceivables,
+  ]);
 
   // Current month goal metrics (always computed against current calendar month)
   const currentMonthMetrics = useMemo(() => {
@@ -433,73 +542,158 @@ export default function ProfitManagement() {
     };
   }, [enrichedSales, accessorySales, monthlyGoal]);
 
-  // Comprehensive monthly receivables and profit breakdown based on installment schedules & accessory sales
-  const monthlyReceivablesBreakdown = useMemo(() => {
-    const map = new Map<string, { key: string; label: string; grossReceivable: number; profitReceivable: number; realizedProfit: number; saleCount: number }>();
+  // Comprehensive monthly receivables projection (ONLY unpaid installments across all sales, exact cent parity with Dashboard/Sales)
+  const monthlyReceivablesSummary = useMemo(() => {
+    interface MonthlyInstallmentDetail {
+      id: string;
+      saleId: string;
+      clientName: string;
+      itemName: string;
+      installmentIndex: number;
+      totalInstallments: number;
+      dueDateStr: string;
+      frequency: string;
+      grossAmount: number;
+      profitAmount: number;
+      isDeletedClient: boolean;
+    }
 
-    // Helper to get or init month bucket
+    const map = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        grossReceivableCents: number;
+        profitReceivableCents: number;
+        saleCount: number;
+        items: MonthlyInstallmentDetail[];
+      }
+    >();
+    let deletedClientsPendingCents = 0;
+
     const getBucket = (dateObj: Date) => {
       const year = dateObj.getFullYear();
       const month = dateObj.getMonth();
       const key = `${year}-${String(month + 1).padStart(2, '0')}`;
       const label = safeFormatDate(dateObj, 'MMMM yyyy', { locale: ptBR });
-      // Capitalize month
       const capitalized = label.charAt(0).toUpperCase() + label.slice(1);
       if (!map.has(key)) {
-        map.set(key, { key, label: capitalized, grossReceivable: 0, profitReceivable: 0, realizedProfit: 0, saleCount: 0 });
+        map.set(key, {
+          key,
+          label: capitalized,
+          grossReceivableCents: 0,
+          profitReceivableCents: 0,
+          saleCount: 0,
+          items: [],
+        });
       }
       return map.get(key)!;
     };
 
-    // 1. Iterate over all sales and distribute installments across their due dates
     for (const r of enrichedSales) {
       if (!r.sale) continue;
       const sellPriceCents = toCents(r.sellPrice);
       const profitCents = toCents(r.profit);
-      if (sellPriceCents <= 0) continue;
+      if (sellPriceCents <= 0 || r.installments <= 1) continue;
 
-      const installments = r.installments;
-      const calculatedInsts = getCalculatedInstallments(r.sale);
-
-      if (installments > 1 && calculatedInsts.length > 1) {
-        // Spread only unpaid installments across their respective month
-        for (const inst of calculatedInsts) {
+      const calculatedInsts = getCalculatedInstallments(r.sale, undefined, collectionSnapshots);
+      const pendingInsts = calculatedInsts
+        .map((inst) => {
           const paidCents = toCents(inst.paidAmount);
           const expectedCents = toCents(inst.expectedAmount);
-          const isPaid = inst.status === 'fully_paid' || paidCents >= expectedCents;
-          if (isPaid) continue; // Skip already paid installments
-
-          const due = typeof inst.dueDate === 'string' ? parseLocalDate(inst.dueDate) : (inst.dueDate instanceof Date ? inst.dueDate : parseLocalDate(String(inst.dueDate)));
-          if (isNaN(due.getTime())) continue;
-          const bucket = getBucket(due);
           const remainingInstCents = Math.max(0, expectedCents - paidCents);
+          const isPaid = inst.status === 'fully_paid' || expectedCents <= 0 || paidCents >= expectedCents;
+          return { inst, remainingInstCents, isPaid };
+        })
+        .filter((x) => !x.isPaid && x.remainingInstCents > 0);
 
-          // Proportional profit for remaining unpaid amount of this installment
-          const instProfitCents = Math.round((profitCents * remainingInstCents) / sellPriceCents);
+      if (pendingInsts.length === 0) continue;
 
-          bucket.grossReceivable += fromCents(remainingInstCents);
-          bucket.profitReceivable += fromCents(instProfitCents);
-          bucket.saleCount += 1;
+      const clientIsDeleted = isSaleClientDeleted(r.sale, clients);
+      const freqLabel = String(r.sale.installment_frequency || 'Mensal');
+
+      // Exact per-sale pending profit reconciliation (eliminates ±R$ 0,01 drift vs Dashboard/KPI cards)
+      const saleRemainingGrossCents = pendingInsts.reduce((s, x) => s + x.remainingInstCents, 0);
+      const exactSalePendingProfitCents = Math.round(
+        (profitCents * Math.min(sellPriceCents, saleRemainingGrossCents)) / sellPriceCents
+      );
+      const instProfitsCents = pendingInsts.map((x) =>
+        Math.round((profitCents * x.remainingInstCents) / sellPriceCents)
+      );
+      const allocatedSum = instProfitsCents.reduce((s, v) => s + v, 0);
+      const residual = exactSalePendingProfitCents - allocatedSum;
+      if (residual !== 0 && instProfitsCents.length > 0) {
+        instProfitsCents[instProfitsCents.length - 1] += residual;
+      }
+
+      for (let i = 0; i < pendingInsts.length; i++) {
+        const { inst, remainingInstCents } = pendingInsts[i];
+        const instProfitCents = instProfitsCents[i];
+        const due =
+          typeof inst.dueDate === 'string'
+            ? parseLocalDate(inst.dueDate)
+            : inst.dueDate instanceof Date
+              ? inst.dueDate
+              : parseLocalDate(String(inst.dueDate));
+        if (isNaN(due.getTime())) continue;
+
+        const bucket = getBucket(due);
+        bucket.grossReceivableCents += remainingInstCents;
+        bucket.profitReceivableCents += instProfitCents;
+        bucket.saleCount += 1;
+        bucket.items.push({
+          id: `${r.sale.id}_inst_${inst.index}`,
+          saleId: r.sale.id,
+          clientName: r.clientName,
+          itemName: r.itemName,
+          installmentIndex: inst.index,
+          totalInstallments: calculatedInsts.length || r.installments,
+          dueDateStr: safeFormatDate(due, 'dd/MM/yyyy'),
+          frequency: freqLabel,
+          grossAmount: fromCents(remainingInstCents),
+          profitAmount: fromCents(instProfitCents),
+          isDeletedClient: clientIsDeleted,
+        });
+        if (clientIsDeleted) {
+          deletedClientsPendingCents += remainingInstCents;
         }
       }
     }
 
-    // 2. Include accessory sales in their sale month
-    for (const acc of accessorySales || []) {
-      const d = parseLocalDate(acc.sale_date || acc.created_at);
-      if (isNaN(d.getTime())) continue;
-      const bucket = getBucket(d);
-      const accProfit = Number(acc.total_profit) || 0;
-      const accTotal = Number(acc.total_price) || 0;
-      bucket.grossReceivable += accTotal;
-      bucket.profitReceivable += accProfit;
-      bucket.realizedProfit += accProfit;
-    }
+    const rows = Array.from(map.values())
+      .sort((a, b) => a.key.localeCompare(b.key))
+      .map((b) => ({
+        key: b.key,
+        label: b.label,
+        saleCount: b.saleCount,
+        grossReceivable: fromCents(b.grossReceivableCents),
+        profitReceivable: fromCents(b.profitReceivableCents),
+        items: b.items.sort((x, y) => {
+          const [dx, mx, yx] = x.dueDateStr.split('/').map(Number);
+          const [dy, my, yy] = y.dueDateStr.split('/').map(Number);
+          const tX = new Date(yx, mx - 1, dx).getTime();
+          const tY = new Date(yy, my - 1, dy).getTime();
+          if (tX !== tY) return tX - tY;
+          return x.clientName.localeCompare(y.clientName);
+        }),
+      }));
 
-    return Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
-  }, [enrichedSales, accessorySales]);
+    const totalInstallments = rows.reduce((s, r) => s + r.saleCount, 0);
+    const totalGross = fromCents(Array.from(map.values()).reduce((s, b) => s + b.grossReceivableCents, 0));
+    const totalProfit = fromCents(Array.from(map.values()).reduce((s, b) => s + b.profitReceivableCents, 0));
 
-  // 6-month revenue, cost and profit evolution (single O(N) bucket pass)
+    return {
+      rows,
+      totalInstallments,
+      totalGross,
+      totalProfit,
+      deletedClientsPendingGross: fromCents(deletedClientsPendingCents),
+    };
+  }, [enrichedSales, collectionSnapshots, clients]);
+
+  const monthlyReceivablesBreakdown = monthlyReceivablesSummary.rows;
+
+  // 6-month revenue, cost and profit evolution (single O(N) bucket pass, matching KPIs)
   const monthlyEvolution = useMemo(() => {
     const now = new Date();
     const months = eachMonthOfInterval({
@@ -520,7 +714,7 @@ export default function ProfitManagement() {
       });
     }
 
-    for (const r of enrichedSales) {
+    for (const r of scopedEnrichedSales) {
       if (categoryFilter !== 'all' && r.category !== categoryFilter) continue;
       const d = r.saleDate;
       const b = buckets.get(`${d.getFullYear()}-${d.getMonth()}`);
@@ -532,10 +726,12 @@ export default function ProfitManagement() {
     }
 
     if (categoryFilter === 'all') {
-      for (const a of accessorySales || []) {
+      for (const a of scopedAccessorySales) {
         const d = parseLocalDate(a.sale_date || a.created_at);
         const b = buckets.get(`${d.getFullYear()}-${d.getMonth()}`);
         if (b) {
+          b.revenue += Number(a.total_price) || 0;
+          b.cost += (Number(a.unit_cost) || 0) * (Number(a.quantity) || 1);
           b.profit += Number(a.total_profit) || 0;
         }
       }
@@ -550,7 +746,7 @@ export default function ProfitManagement() {
         Lucro: Number(b.profit.toFixed(2)),
       };
     });
-  }, [enrichedSales, accessorySales, categoryFilter]);
+  }, [scopedEnrichedSales, scopedAccessorySales, categoryFilter]);
 
   // Category breakdown
   const categoryBreakdown = useMemo(() => {
@@ -627,6 +823,8 @@ export default function ProfitManagement() {
         refetchConsoles(),
         refetchProducts(),
         refetchClients(),
+        refetchSnapshots(),
+        queryClient.invalidateQueries({ queryKey: ['collection_snapshots'] }),
         queryClient.invalidateQueries({ queryKey: ['accessory_sales'] }),
         queryClient.invalidateQueries({ queryKey: ['gift_dispatches'] }),
         queryClient.invalidateQueries({ queryKey: ['gift_purchases'] }),
@@ -650,10 +848,13 @@ export default function ProfitManagement() {
       'Item',
       'Categoria',
       'Pagamento',
+      'Parcelas Pagas',
       'Custo Compra',
       'Valor Venda',
       'Lucro',
       'Margem %',
+      'Recebido Bruto',
+      'Saldo Pendente Bruto',
       'Lucro Recebido',
       'Lucro a Receber',
       'Situacao',
@@ -664,10 +865,13 @@ export default function ProfitManagement() {
       `"${r.itemName.replace(/"/g, '""')}"`,
       r.categoryLabel,
       r.paymentMethod,
+      `${r.installmentsPaid}/${r.installments}`,
       r.buyPrice.toFixed(2),
       r.sellPrice.toFixed(2),
       r.profit.toFixed(2),
       r.marginPct.toFixed(1),
+      r.receivedAmount.toFixed(2),
+      r.pendingAmount.toFixed(2),
       r.receivedProfit.toFixed(2),
       r.pendingProfit.toFixed(2),
       r.isSettled ? 'Quitada' : 'Parcelada',
@@ -742,6 +946,53 @@ export default function ProfitManagement() {
             {isSyncing ? 'Sincronizando...' : 'Atualizar'}
           </button>
         </div>
+      </div>
+
+      {/* Annual Closing Scope Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 min-w-0">
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-muted border border-border/60 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCycleMode('cycle')}
+              className={cn(
+                'inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer',
+                cycleMode === 'cycle'
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <Clock className="h-3.5 w-3.5" />
+              Ciclo Atual
+            </button>
+            <button
+              type="button"
+              onClick={() => setCycleMode('geral')}
+              className={cn(
+                'inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer',
+                cycleMode === 'geral'
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              Resumo Geral
+            </button>
+          </div>
+          <span className="text-xs text-muted-foreground tabular-nums truncate">
+            {cycleMode === 'geral'
+              ? 'Todos os anos e ciclos acumulados'
+              : latestClosing
+                ? `Ciclo aberto · Último fechamento: ${latestClosing.label} (${safeFormatDate(latestClosing.closedAt, 'dd/MM/yyyy')})`
+                : 'Ciclo aberto · Compatível com Dashboard e Vendas'}
+          </span>
+        </div>
+        <Link
+          to="/"
+          className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap shrink-0"
+        >
+          Ir para Fechamento Anual →
+        </Link>
       </div>
 
       {/* Period & Quick Filter Strip */}
@@ -845,7 +1096,9 @@ export default function ProfitManagement() {
               {formatBRL(summary.combinedPendingProfit)}
             </div>
             <p className="text-xs text-muted-foreground mt-1 tabular-nums">
-              Fração de lucro em parcelas pendentes ({formatBRL(summary.totalRemainingBalance)} bruto)
+              {cycleMode === 'cycle' && latestClosing && period === 'all' && categoryFilter === 'all' && statusFilter === 'all' && !debouncedSearchTerm.trim()
+                ? `Inclui parcelas de ciclos fechados (${formatBRL(summary.totalRemainingBalance)} bruto)`
+                : `Fração de lucro em parcelas pendentes (${formatBRL(summary.totalRemainingBalance)} bruto)`}
             </p>
           </CardContent>
         </Card>
@@ -1209,7 +1462,7 @@ export default function ProfitManagement() {
                           <div>
                             <div className="text-foreground font-semibold">{formatBRL(row.receivedProfit)}</div>
                             <div className="text-[10px] text-amber-500">
-                              +{formatBRL(row.pendingProfit)} a rec.
+                              +{formatBRL(row.pendingProfit)} lucro · {formatBRL(row.pendingAmount)} bruto
                             </div>
                           </div>
                         )}
@@ -1297,7 +1550,7 @@ export default function ProfitManagement() {
         (typeof document !== 'undefined' ? (
           createPortal(
             <div className="fixed inset-0 z-[220] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-              <div className="bg-card text-foreground border border-border rounded-2xl w-full max-w-2xl max-h-[85dvh] flex flex-col overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+              <div className="bg-card text-foreground border border-border rounded-2xl w-full max-w-3xl max-h-[85dvh] flex flex-col overflow-hidden shadow-2xl animate-in fade-in zoom-in-95 duration-150">
                 {/* Header */}
                 <div className="px-4 py-3.5 bg-slate-900 text-white border-b border-white/10 flex items-center justify-between shrink-0">
                   <div className="flex items-center gap-2.5">
@@ -1307,7 +1560,7 @@ export default function ProfitManagement() {
                     <div>
                       <h3 className="text-base font-bold tracking-tight">Recebíveis &amp; Lucros por Mês</h3>
                       <p className="text-xs text-slate-300">
-                        Projeção mês a mês de faturamento e lucro com base nas parcelas e vendas cadastradas
+                        Clique em um mês para conferir cada cliente, vencimento e parcela incluída
                       </p>
                     </div>
                   </div>
@@ -1328,7 +1581,7 @@ export default function ProfitManagement() {
                     </div>
                   ) : (
                     <div className="rounded-xl border border-border overflow-x-auto custom-scrollbar">
-                      <table className="w-full min-w-[440px] text-left border-collapse text-xs">
+                      <table className="w-full min-w-[460px] text-left border-collapse text-xs">
                         <thead>
                           <tr className="bg-muted/60 border-b border-border text-muted-foreground uppercase text-[10px] tracking-wider">
                             <th className="px-3 py-2.5 font-bold">Mês / Período</th>
@@ -1338,32 +1591,102 @@ export default function ProfitManagement() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-border">
-                          {monthlyReceivablesBreakdown.map((row) => (
-                            <tr key={row.key} className="hover:bg-muted/30 transition">
-                              <td className="px-3 py-2.5 font-bold text-foreground whitespace-nowrap">
-                                {row.label}
-                              </td>
-                              <td className="px-2.5 py-2.5 text-center text-muted-foreground tabular-nums whitespace-nowrap">
-                                {row.saleCount}
-                              </td>
-                              <td className="px-3 py-2.5 text-right font-medium text-foreground tabular-nums whitespace-nowrap">
-                                {formatBRL(row.grossReceivable)}
-                              </td>
-                              <td className="px-3 py-2.5 text-right font-bold text-emerald-600 dark:text-emerald-400 tabular-nums whitespace-nowrap">
-                                {formatBRL(row.profitReceivable)}
-                              </td>
-                            </tr>
-                          ))}
+                          {monthlyReceivablesBreakdown.map((row) => {
+                            const isExpanded = expandedMonthKey === row.key;
+                            return (
+                              <React.Fragment key={row.key}>
+                                <tr
+                                  onClick={() => setExpandedMonthKey(isExpanded ? null : row.key)}
+                                  className="hover:bg-muted/40 transition cursor-pointer select-none"
+                                >
+                                  <td className="px-3 py-2.5 font-bold text-foreground whitespace-nowrap">
+                                    <span className="inline-flex items-center gap-1.5">
+                                      {isExpanded ? (
+                                        <ChevronDown className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                                      ) : (
+                                        <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                      )}
+                                      {row.label}
+                                    </span>
+                                  </td>
+                                  <td className="px-2.5 py-2.5 text-center text-muted-foreground tabular-nums whitespace-nowrap font-semibold">
+                                    {row.saleCount}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right font-medium text-foreground tabular-nums whitespace-nowrap">
+                                    {formatBRL(row.grossReceivable)}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right font-bold text-emerald-600 dark:text-emerald-400 tabular-nums whitespace-nowrap">
+                                    {formatBRL(row.profitReceivable)}
+                                  </td>
+                                </tr>
+                                {isExpanded && (
+                                  <tr className="bg-muted/20">
+                                    <td colSpan={4} className="px-3 py-2">
+                                      <div className="divide-y divide-border/50 text-[11px]">
+                                        {row.items.map((item) => (
+                                          <div
+                                            key={item.id}
+                                            className="flex items-center justify-between gap-3 py-1.5"
+                                          >
+                                            <div className="min-w-0 flex-1">
+                                              <div className="font-semibold text-foreground truncate">
+                                                {item.clientName}
+                                                {item.isDeletedClient && (
+                                                  <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">
+                                                    (cliente excluído)
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <div className="text-[10px] text-muted-foreground truncate tabular-nums">
+                                                {item.dueDateStr} · Parc. {item.installmentIndex}/{item.totalInstallments} · {item.frequency} · {item.itemName}
+                                              </div>
+                                            </div>
+                                            <div className="text-right tabular-nums whitespace-nowrap shrink-0">
+                                              <div className="font-semibold text-foreground">
+                                                {formatBRL(item.grossAmount)}
+                                              </div>
+                                              <div className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                                                Lucro {formatBRL(item.profitAmount)}
+                                              </div>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
+                            );
+                          })}
                         </tbody>
+                        <tfoot>
+                          <tr className="bg-muted/50 border-t-2 border-border font-bold text-xs">
+                            <td className="px-3 py-2.5 text-foreground">Total Geral a Receber</td>
+                            <td className="px-2.5 py-2.5 text-center text-foreground tabular-nums">
+                              {monthlyReceivablesSummary.totalInstallments}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-amber-600 dark:text-amber-400 tabular-nums whitespace-nowrap">
+                              {formatBRL(monthlyReceivablesSummary.totalGross)}
+                            </td>
+                            <td className="px-3 py-2.5 text-right text-emerald-600 dark:text-emerald-400 tabular-nums whitespace-nowrap">
+                              {formatBRL(monthlyReceivablesSummary.totalProfit)}
+                            </td>
+                          </tr>
+                        </tfoot>
                       </table>
                     </div>
+                  )}
+                  {monthlyReceivablesSummary.deletedClientsPendingGross > 0 && (
+                    <p className="text-[11px] text-muted-foreground px-1">
+                      Nota: inclui {formatBRL(monthlyReceivablesSummary.deletedClientsPendingGross)} de vendas antigas cujos clientes foram excluídos (ocultas apenas das cobranças/notificações do WhatsApp).
+                    </p>
                   )}
                 </div>
 
                 {/* Footer */}
                 <div className="p-3.5 bg-muted/40 border-t border-border flex items-center justify-between shrink-0">
-                  <span className="text-xs text-muted-foreground">
-                    Total de {monthlyReceivablesBreakdown.length} mês(es) mapeado(s).
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {monthlyReceivablesBreakdown.length} mês(es) · {monthlyReceivablesSummary.totalInstallments} parcela(s) pendente(s)
                   </span>
                   <button
                     type="button"

@@ -16,6 +16,7 @@ import {
   runCoalescedRead,
   invalidateReadCache,
 } from './smartCache';
+import { ANNUAL_CLOSINGS_STORAGE_KEY, mergeAnnualClosingsStates } from './annualClosingService';
 
 let authenticatedUserId: string | null = null;
 let lastKnownUserIdFromRows: string | null = null;
@@ -718,14 +719,16 @@ export const getCloudTargetBases = (): string[] => {
   const bases = [primary];
   if (typeof window !== 'undefined') {
     try {
-      const customServer = localStorage.getItem('custom_cloud_server_url');
-      const origin = window.location.origin || '';
-      if (!customServer && !primary.includes('godshop.pages.dev') && origin.startsWith('http')) {
-        bases.push(PRODUCTION_CLOUD_URL);
+      const origin = (window.location.origin || '').replace(/\/$/, '');
+      if (origin && origin.startsWith('http') && !bases.includes(origin)) {
+        bases.push(origin);
       }
     } catch {}
   }
-  return Array.from(new Set(bases));
+  if (!bases.includes(PRODUCTION_CLOUD_URL)) {
+    bases.push(PRODUCTION_CLOUD_URL);
+  }
+  return Array.from(new Set(bases.filter(Boolean)));
 };
 
 const fetchWithCloudTimeout = async (url: string, init: RequestInit, timeoutMs = 12000): Promise<Response> => {
@@ -793,7 +796,12 @@ export const notifyDataMutation = (table: string, action: 'create' | 'update' | 
       invalidateReadCache('iphones');
       invalidateReadCache('consoles');
       invalidateReadCache('products');
+      invalidateReadCache('collection_snapshots');
       if (item?.id) invalidateCachedLocalJson(`inst_payments_${item.id}`);
+    } else if (table === 'clients' && action === 'delete') {
+      invalidateReadCache('sales');
+      invalidateReadCache('collection_snapshots');
+      invalidateReadCache('collection_history');
     }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('device_data_mutated', { detail: { table, action, item } }));
@@ -828,6 +836,17 @@ function mergeCloudSnapshotMaps(primaryData: any, mirrorData: any): any {
     custom_frequencies: { ...(mirrorData.custom_frequencies || {}), ...(primaryData.custom_frequencies || {}) },
     custom_installments: { ...(mirrorData.custom_installments || {}), ...(primaryData.custom_installments || {}) },
   };
+  if (
+    mirrorData.store_settings?.[ANNUAL_CLOSINGS_STORAGE_KEY] ||
+    primaryData.store_settings?.[ANNUAL_CLOSINGS_STORAGE_KEY]
+  ) {
+    merged.store_settings[ANNUAL_CLOSINGS_STORAGE_KEY] = JSON.stringify(
+      mergeAnnualClosingsStates(
+        mirrorData.store_settings?.[ANNUAL_CLOSINGS_STORAGE_KEY],
+        primaryData.store_settings?.[ANNUAL_CLOSINGS_STORAGE_KEY]
+      )
+    );
+  }
   for (const table of ALL_APP_TABLES) {
     const delSet = new Set<string>([
       ...(Array.isArray(mirrorData.deleted_ids?.[table]) ? mirrorData.deleted_ids[table] : []),
@@ -1091,6 +1110,7 @@ const STORE_SETTINGS_KEYS = [
   'auto_pix_info',
   'godshop_billing_config',
   'godshop_billing_templates',
+  'godshop_annual_closings',
   'app_theme',
   'app_logo',
   'app_background'
@@ -1197,11 +1217,109 @@ function normalizeKnownSaleRecord(s: any): any {
         : JSON.stringify(custObj),
     };
   }
+  if (s.id === 'e5ddf9ef-a2b0-46b7-893e-5cd587c8af46' && typeof window !== 'undefined') {
+    try {
+      const flagKey = 'cleanup_e5ddf9ef_auto_payment_v1';
+      if (!localStorage.getItem(flagKey)) {
+        localStorage.removeItem(`inst_payments_${s.id}`);
+        invalidateCachedLocalJson(`inst_payments_${s.id}`);
+        saveStoredInstallmentCount(s.id, 0, true);
+        localStorage.setItem(flagKey, '1');
+      }
+    } catch {}
+  }
   return s;
 }
 
 const listIdMapCache = new WeakMap<any[], Map<string, any>>();
-let lastPublicSalesExpressSweepTs = 0;
+let lastPublicSalesBatchSweepTs = 0;
+
+function hasRealSaleSignature(sale: any): boolean {
+  if (!sale || typeof sale !== 'object') return false;
+  const candidates = [
+    sale.signature_data,
+    sale.signatureInfo?.signature_data,
+    sale.sale_data?.signature_data,
+    sale.sale_data?.signatureInfo?.signature_data,
+    sale.formalization_snapshot?.signatureData,
+    sale.formalizationSnapshot?.signatureData,
+    sale.sale_data?.formalizationSnapshot?.signatureData,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim().length > 10 && val !== '[truncated]') {
+      return true;
+    }
+  }
+  return Boolean(
+    sale.signed_at ||
+    sale.signatureInfo?.signed_at ||
+    sale.sale_data?.signed_at ||
+    sale.sale_data?.signatureInfo?.signed_at ||
+    sale.formalization_snapshot?.signedAt ||
+    sale.formalizationSnapshot?.signedAt ||
+    sale.sale_data?.formalizationSnapshot?.signedAt
+  );
+}
+
+function pickBestSaleSignature(...items: any[]): string | undefined {
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    const candidates = [
+      it.signature_data,
+      it.signatureInfo?.signature_data,
+      it.sale_data?.signature_data,
+      it.sale_data?.signatureInfo?.signature_data,
+      it.formalization_snapshot?.signatureData,
+      it.formalizationSnapshot?.signatureData,
+      it.sale_data?.formalizationSnapshot?.signatureData,
+    ];
+    for (const val of candidates) {
+      if (typeof val === 'string' && val.trim().length > 10 && val !== '[truncated]') {
+        return val;
+      }
+    }
+  }
+  for (const it of items) {
+    if (it?.signature_data && it.signature_data !== '[truncated]') return it.signature_data;
+  }
+  return undefined;
+}
+
+async function fetchSignedPublicSalesBatch(force = false): Promise<Map<string, any>> {
+  const resultMap = new Map<string, any>();
+  if (!shouldAttemptCloudFetch()) return resultMap;
+  const now = Date.now();
+  if (!force && now - lastPublicSalesBatchSweepTs < 5000) {
+    return resultMap;
+  }
+  lastPublicSalesBatchSweepTs = now;
+
+  const bases = getCloudTargetBases();
+  await Promise.all(
+    bases.map(async (base) => {
+      try {
+        const res = await fetchWithCloudTimeout(
+          `${base}/api/public-sales?signed=1&t=${now}`,
+          { method: 'GET', cache: 'no-store' },
+          8000
+        );
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const json = await res.json();
+          const list = Array.isArray(json?.data) ? json.data : [];
+          for (const entry of list) {
+            const targetId = entry?.id || entry?.sale_id;
+            if (!targetId) continue;
+            if (!resultMap.has(targetId)) {
+              resultMap.set(targetId, entry);
+            }
+          }
+        }
+      } catch {}
+    })
+  );
+  return resultMap;
+}
 
 function getIndexedMapForList(list: any[] | undefined): Map<string, any> | null {
   if (!Array.isArray(list) || list.length === 0) return null;
@@ -1329,73 +1447,44 @@ export const db = {
 
     pullFromCloudInFlight = (async () => {
     try {
-      let cloudData = await cloudApi.pullAll() || {};
+      const [pulledCloudData, batchSignedPublicSales, supaPublicSalesRes] = await Promise.all([
+        cloudApi.pullAll().catch(() => null),
+        fetchSignedPublicSalesBatch(true).catch(() => new Map<string, any>()),
+        Promise.resolve(supabase.from('public_sales').select('*')).catch(() => ({ data: null })),
+      ]);
 
-      // If Express cloud database is not available (e.g. running in standalone EXE, APK, or remote client),
-      // directly pull the tables from Supabase so all devices share the exact same data!
+      let cloudData: any = pulledCloudData || {};
+
+      // Merge both /api/public-sales?signed=1 and /api/cloud-db/public_sales into a single lookup map
+      const mergedPublicSalesById = new Map<string, any>();
+      for (const [pubId, pubEntry] of batchSignedPublicSales.entries()) {
+        if (pubId) mergedPublicSalesById.set(pubId, pubEntry);
+      }
+      if (Array.isArray(supaPublicSalesRes?.data)) {
+        for (const pubEntry of supaPublicSalesRes.data) {
+          const pubId = pubEntry?.id || pubEntry?.sale_id;
+          if (!pubId) continue;
+          const sig = pubEntry.signature_data || pubEntry.sale_data?.signatureInfo?.signature_data || pubEntry.sale_data?.signature_data;
+          const at = pubEntry.signed_at || pubEntry.sale_data?.signatureInfo?.signed_at || pubEntry.sale_data?.signed_at;
+          if ((sig || at) && !mergedPublicSalesById.has(pubId)) {
+            mergedPublicSalesById.set(pubId, pubEntry);
+          }
+        }
+      }
+
+      // If Express/D1 cloud database returned empty, fallback to direct Supabase tables
       if (!cloudData || Object.keys(cloudData).length === 0) {
         try {
-          const [salesRes, clientsRes, iphonesRes, consolesRes, suppliersRes, pricesRes, publicSalesRes] = await Promise.all([
+          const [salesRes, clientsRes, iphonesRes, consolesRes, suppliersRes, pricesRes] = await Promise.all([
             supabase.from('sales').select('*'),
             supabase.from('clients').select('*'),
             supabase.from('iphones').select('*'),
             supabase.from('consoles').select('*'),
             supabase.from('suppliers').select('*'),
             supabase.from('prices').select('*'),
-            supabase.from('public_sales').select('*')
           ]);
 
           const supaSales = salesRes.data || [];
-          const publicSales = publicSalesRes.data || [];
-
-          // Enrich sales with signatures and installment details from public_sales if available
-          if (publicSales.length > 0 && supaSales.length > 0) {
-            const publicSalesById = new Map<string, any>();
-            for (const p of publicSales) {
-              if (p?.id) publicSalesById.set(p.id, p);
-              if (p?.sale_id) publicSalesById.set(p.sale_id, p);
-            }
-            for (const s of supaSales) {
-              const pub = publicSalesById.get(s.id);
-              if (pub) {
-                const sigData = pub.signature_data || pub.sale_data?.signatureInfo?.signature_data || pub.sale_data?.signature_data;
-                const sigAt = pub.signed_at || pub.sale_data?.signatureInfo?.signed_at || pub.sale_data?.signed_at;
-                const sigIp = pub.signed_ip || pub.sale_data?.signatureInfo?.signed_ip || pub.sale_data?.signed_ip;
-                if (sigData && !s.signature_data) {
-                  s.signature_data = sigData;
-                  s.signed_at = sigAt;
-                  s.signed_ip = sigIp;
-                }
-                const pubFreq = normalizeInstallmentFrequency(pub.sale_data?.sale?.installment_frequency);
-                if (pubFreq && (pubFreq === 'Semanal' || pubFreq === 'Quinzenal') && (!s.installment_frequency || s.installment_frequency === 'Mensal')) {
-                  s.installment_frequency = pubFreq;
-                }
-                if (!s.first_installment_date && pub.sale_data?.sale?.first_installment_date) {
-                  s.first_installment_date = pub.sale_data.sale.first_installment_date;
-                }
-                const pubPromCfg = pub.sale_data?.promissoryConfig || pub.sale_data?.sale?.promissory_config;
-                if (pubPromCfg) {
-                  s.promissory_config = pubPromCfg;
-                  saveStoredPromissoryConfig(s.id, pubPromCfg);
-                }
-                const pubSnap = pub.sale_data?.formalizationSnapshot || pub.sale_data?.sale?.formalization_snapshot;
-                const pubHist = pub.sale_data?.formalizationHistory || pub.sale_data?.sale?.formalization_history;
-                const pubVer = pub.sale_data?.documentVersion || pub.sale_data?.sale?.document_version;
-                if (pubSnap || pubHist || pubVer) {
-                  if (pubVer) s.document_version = pubVer;
-                  if (pubSnap) s.formalization_snapshot = pubSnap;
-                  if (pubHist) s.formalization_history = pubHist;
-                  saveStoredFormalizationState(s.id, {
-                    ...(pubVer ? { document_version: pubVer } : {}),
-                    ...(pubSnap ? { formalization_snapshot: pubSnap } : {}),
-                    ...(pubHist ? { formalization_history: pubHist } : {}),
-                    ...(pubPromCfg ? { promissory_config: pubPromCfg } : {}),
-                  });
-                }
-              }
-            }
-          }
-
           if (supaSales.length > 0 || (clientsRes.data && clientsRes.data.length > 0)) {
             cloudData = {
               sales: supaSales,
@@ -1408,6 +1497,54 @@ export const db = {
           }
         } catch (supaPullErr) {
           console.warn('[Direct Supabase Pull] Warning:', supaPullErr);
+        }
+      }
+
+      // Always enrich cloudData.sales with any signed records found in public_sales (even when cloudData was non-empty)
+      if (mergedPublicSalesById.size > 0 && Array.isArray(cloudData?.sales)) {
+        for (const s of cloudData.sales) {
+          if (!s?.id) continue;
+          const pub = mergedPublicSalesById.get(s.id);
+          if (!pub) continue;
+          const sigData = pub.signature_data || pub.sale_data?.signatureInfo?.signature_data || pub.sale_data?.signature_data;
+          const sigAt = pub.signed_at || pub.sale_data?.signatureInfo?.signed_at || pub.sale_data?.signed_at;
+          const sigIp = pub.signed_ip || pub.sale_data?.signatureInfo?.signed_ip || pub.sale_data?.signed_ip;
+          const sigPhoto = pub.client_photo || pub.sale_data?.client_photo || pub.sale_data?.signatureInfo?.client_photo || pub.sale_data?.client?.foto_cliente_url;
+          const sigPhotoAt = pub.client_photo_captured_at || pub.sale_data?.client_photo_captured_at || pub.sale_data?.signatureInfo?.client_photo_captured_at || pub.sale_data?.client?.foto_cliente_capturada_em;
+          if ((sigData || sigAt) && !hasRealSaleSignature(s)) {
+            if (sigData) s.signature_data = sigData;
+            if (sigAt) s.signed_at = sigAt;
+            if (sigIp) s.signed_ip = sigIp;
+            if (sigPhoto && !s.client_photo) s.client_photo = sigPhoto;
+            if (sigPhotoAt && !s.client_photo_captured_at) s.client_photo_captured_at = sigPhotoAt;
+            s.updated_at = s.updated_at && s.updated_at > (sigAt || '') ? s.updated_at : (sigAt || new Date().toISOString());
+          }
+          const pubFreq = normalizeInstallmentFrequency(pub.sale_data?.sale?.installment_frequency);
+          if (pubFreq && (pubFreq === 'Semanal' || pubFreq === 'Quinzenal') && (!s.installment_frequency || s.installment_frequency === 'Mensal')) {
+            s.installment_frequency = pubFreq;
+          }
+          if (!s.first_installment_date && pub.sale_data?.sale?.first_installment_date) {
+            s.first_installment_date = pub.sale_data.sale.first_installment_date;
+          }
+          const pubPromCfg = pub.sale_data?.promissoryConfig || pub.sale_data?.sale?.promissory_config;
+          if (pubPromCfg) {
+            s.promissory_config = pubPromCfg;
+            saveStoredPromissoryConfig(s.id, pubPromCfg);
+          }
+          const pubSnap = pub.sale_data?.formalizationSnapshot || pub.sale_data?.sale?.formalization_snapshot;
+          const pubHist = pub.sale_data?.formalizationHistory || pub.sale_data?.sale?.formalization_history;
+          const pubVer = pub.sale_data?.documentVersion || pub.sale_data?.sale?.document_version;
+          if (pubSnap || pubHist || pubVer) {
+            if (pubVer) s.document_version = pubVer;
+            if (pubSnap) s.formalization_snapshot = pubSnap;
+            if (pubHist) s.formalization_history = pubHist;
+            saveStoredFormalizationState(s.id, {
+              ...(pubVer ? { document_version: pubVer } : {}),
+              ...(pubSnap ? { formalization_snapshot: pubSnap } : {}),
+              ...(pubHist ? { formalization_history: pubHist } : {}),
+              ...(pubPromCfg ? { promissory_config: pubPromCfg } : {}),
+            });
+          }
         }
       }
 
@@ -1591,6 +1728,8 @@ export const db = {
 
       // Restore custom payments dictionary (respecting newer timestamps for payment reverts)
       if (cloudData.custom_payments && typeof cloudData.custom_payments === 'object') {
+        const extractNum = (val: any) =>
+          val && typeof val === 'object' ? (val.paid === false ? 0 : Number(val.amount) || 0) : Number(val) || 0;
         for (const [saleId, paymentsJson] of Object.entries(cloudData.custom_payments)) {
           if (typeof paymentsJson === 'string') {
             const current = localStorage.getItem(`inst_payments_${saleId}`);
@@ -1600,6 +1739,7 @@ export const db = {
 
             if (current !== paymentsJson) {
               let mergedJson = paymentsJson;
+              let mergedObjParsed: Record<string, any> | null = null;
               if (current) {
                 try {
                   const currObj = JSON.parse(current);
@@ -1610,8 +1750,8 @@ export const db = {
                   for (const key of allKeys) {
                     const hasCurr = Object.prototype.hasOwnProperty.call(currObj, key);
                     const hasCloud = Object.prototype.hasOwnProperty.call(cloudObj, key);
-                    const cVal = Number(currObj[key]) || 0;
-                    const clVal = Number(cloudObj[key]) || 0;
+                    const cVal = extractNum(currObj[key]);
+                    const clVal = extractNum(cloudObj[key]);
                     if (isCloudNewer) {
                       mergedObj[key] = hasCloud ? clVal : cVal;
                     } else if (isLocalNewer) {
@@ -1620,11 +1760,19 @@ export const db = {
                       mergedObj[key] = cVal > 0 ? cVal : (clVal > 0 ? clVal : (hasCloud ? clVal : cVal));
                     }
                   }
+                  mergedObjParsed = mergedObj;
                   mergedJson = JSON.stringify(mergedObj);
                 } catch (e) {}
+              } else {
+                try {
+                  mergedObjParsed = JSON.parse(paymentsJson);
+                } catch {}
               }
               if (current !== mergedJson) {
                 safeSetLocalStorage(`inst_payments_${saleId}`, mergedJson);
+                if (mergedObjParsed) {
+                  primeCachedLocalJson(`inst_payments_${saleId}`, mergedJson, mergedObjParsed);
+                }
                 hasChanged = true;
               }
             }
@@ -1672,12 +1820,28 @@ export const db = {
         }
       }
 
-      // Restore store settings (branding, templates, whatsapp, pix)
+      // Restore store settings (branding, templates, whatsapp, pix, annual closings)
       if (cloudData.store_settings && typeof cloudData.store_settings === 'object') {
         for (const key of STORE_SETTINGS_KEYS) {
           const cloudVal = cloudData.store_settings[key];
           if (cloudVal !== undefined && cloudVal !== null && cloudVal !== '') {
             const localVal = localStorage.getItem(key);
+            if (key === ANNUAL_CLOSINGS_STORAGE_KEY) {
+              const mergedClosings = mergeAnnualClosingsStates(localVal, cloudVal);
+              const mergedJson = JSON.stringify(mergedClosings);
+              if (localVal !== mergedJson) {
+                try {
+                  await safeSaveStoreSetting(key, mergedJson);
+                  hasChanged = true;
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('annual_closings_updated', { detail: mergedClosings }));
+                  }
+                } catch (e) {
+                  console.warn(`[Cloud Sync] Skipped setting ${key}:`, e);
+                }
+              }
+              continue;
+            }
             if (!localVal || (localVal !== cloudVal && !localVal.trim())) {
               try {
                 await safeSaveStoreSetting(key, cloudVal);
@@ -2722,11 +2886,39 @@ export const db = {
       }
     },
     delete: async (id: string) => {
-      recordLocalDelete('clients', id);
       const local = getLocalData('clients');
+      const targetClient = local.find(item => item.id === id);
+      if (targetClient && typeof window !== 'undefined') {
+        try {
+          const existingMeta = getCachedLocalJson<Array<{ id?: string; name?: string; cpf?: string; phone?: string }>>(
+            'db_deleted_clients_meta',
+            []
+          );
+          if (!existingMeta.some(m => m?.id === id)) {
+            const nextMeta = [
+              ...existingMeta.slice(-199),
+              {
+                id,
+                name: targetClient.name,
+                cpf: targetClient.cpf,
+                phone: targetClient.phone,
+              },
+            ];
+            const serialized = JSON.stringify(nextMeta);
+            safeSetLocalStorage('db_deleted_clients_meta', serialized);
+            primeCachedLocalJson('db_deleted_clients_meta', serialized, nextMeta);
+          }
+        } catch {}
+      }
+
+      recordLocalDelete('clients', id);
       setLocalData('clients', local.filter(item => item.id !== id));
-      cloudApi.deleteItem('clients', id).catch(err => console.warn('[Cloud Delete] Warn:', err));
       notifyDataMutation('clients', 'delete', { id });
+
+      await Promise.race([
+        cloudApi.deleteItem('clients', id).catch(err => console.warn('[Cloud Delete] Warn:', err)),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
 
       try {
         const userId = await getCurrentUserId();
@@ -3156,186 +3348,155 @@ export const db = {
           }
         }
 
-        const pendingSyncIds = (data || [])
-          .filter(s =>
-            s &&
-            s.id &&
-            !String(s.id).startsWith('pair_') &&
-            (
-              !s.signature_data ||
-              s.signature_data.length < 50 ||
-              !s.signed_at
-            )
-          )
-          .map(s => s.id);
+        const allCandidateIdsSet = new Set<string>();
+        const pendingSyncSet = new Set<string>();
+        for (const s of [...(data || []), ...cloudSales, ...localDataCache]) {
+          if (!s || !s.id || String(s.id).startsWith('pair_')) continue;
+          allCandidateIdsSet.add(s.id);
+          const mergedCandidate = {
+            ...(localSalesMap.get(s.id) || {}),
+            ...(cloudSalesMap.get(s.id) || {}),
+            ...(dataById.get(s.id) || {}),
+          };
+          if (!hasRealSaleSignature(mergedCandidate)) {
+            pendingSyncSet.add(s.id);
+          }
+        }
+        const pendingSyncIds = Array.from(pendingSyncSet);
 
         if (pendingSyncIds.length > 0) {
           try {
-            const chunkSize = 50;
-            const resolvedViaBatch = new Set<string>();
-            // 1. First, check Supabase public_sales directly (reliable for APKs and native apps)
-            for (let i = 0; i < pendingSyncIds.length; i += chunkSize) {
-              const chunk = pendingSyncIds.slice(i, i + chunkSize);
-              const { data: publicSigs } = await supabase
-                .from('public_sales')
-                .select('*')
-                .in('id', chunk);
+            const batchSignedMap = new Map<string, any>();
 
-              if (publicSigs && publicSigs.length > 0) {
-                const localSales = getLocalData('sales');
-                let updatedLocal = [...localSales];
+            // Fetch both D1/Express /api/cloud-db/public_sales AND /api/public-sales?signed=1 in parallel (covers ALL pending sales with zero slice starvation)
+            const [supaPubRes, expressBatchMap] = await Promise.all([
+              Promise.resolve(supabase.from('public_sales').select('*').in('id', pendingSyncIds)).catch(() => ({ data: null })),
+              fetchSignedPublicSalesBatch(Boolean(options?.bypassCache)).catch(() => new Map<string, any>()),
+            ]);
 
-                for (const sig of publicSigs) {
-                  const targetSaleId = sig.id || sig.sale_id;
-                  if (!targetSaleId) continue;
+            if (Array.isArray(supaPubRes?.data)) {
+              for (const sig of supaPubRes.data) {
+                const targetSaleId = sig?.id || sig?.sale_id;
+                if (targetSaleId) batchSignedMap.set(targetSaleId, sig);
+              }
+            }
+            for (const [targetSaleId, sig] of expressBatchMap.entries()) {
+              if (!targetSaleId || !pendingSyncSet.has(targetSaleId)) continue;
+              const existing = batchSignedMap.get(targetSaleId);
+              const existingHasSig = Boolean(existing?.signature_data || existing?.signed_at || existing?.sale_data?.signatureInfo?.signature_data);
+              if (!existing || !existingHasSig) {
+                batchSignedMap.set(targetSaleId, sig);
+              }
+            }
 
-                  const sigData = sig.signature_data || sig.sale_data?.signatureInfo?.signature_data || sig.sale_data?.signature_data;
-                  const sigAt = sig.signed_at || sig.sale_data?.signatureInfo?.signed_at || sig.sale_data?.signed_at;
-                  const sigIp = sig.signed_ip || sig.sale_data?.signatureInfo?.signed_ip || sig.sale_data?.signed_ip;
-                  const sigPhoto = sig.client_photo || sig.sale_data?.client_photo || sig.sale_data?.signatureInfo?.client_photo || sig.sale_data?.client?.foto_cliente_url;
-                  const sigPhotoAt = sig.client_photo_captured_at || sig.sale_data?.client_photo_captured_at || sig.sale_data?.signatureInfo?.client_photo_captured_at || sig.sale_data?.client?.foto_cliente_capturada_em;
-                  if (sigData || sigAt) resolvedViaBatch.add(targetSaleId);
+            if (batchSignedMap.size > 0) {
+              const localSales = getLocalData('sales');
+              let updatedLocal = [...localSales];
+              let updatedClientsCache: any[] | null = null;
 
-                  const rowToUpdate = dataById.get(targetSaleId);
-                  const pubFreq = normalizeInstallmentFrequency(sig.sale_data?.sale?.installment_frequency);
-                  const pubFirstDate = sig.sale_data?.sale?.first_installment_date;
-                  const pubInstCount = Math.round(Number(sig.sale_data?.sale?.installments || 0));
+              for (const [targetSaleId, sig] of batchSignedMap.entries()) {
+                const sigData = sig.signature_data || sig.sale_data?.signatureInfo?.signature_data || sig.sale_data?.signature_data;
+                const sigAt = sig.signed_at || sig.sale_data?.signatureInfo?.signed_at || sig.sale_data?.signed_at;
+                const sigIp = sig.signed_ip || sig.sale_data?.signatureInfo?.signed_ip || sig.sale_data?.signed_ip;
+                const sigPhoto = sig.client_photo || sig.sale_data?.client_photo || sig.sale_data?.signatureInfo?.client_photo || sig.sale_data?.client?.foto_cliente_url;
+                const sigPhotoAt = sig.client_photo_captured_at || sig.sale_data?.client_photo_captured_at || sig.sale_data?.signatureInfo?.client_photo_captured_at || sig.sale_data?.client?.foto_cliente_capturada_em;
 
-                  if (pubInstCount > 1 && !isExplicitSingleInstallmentOverride(targetSaleId)) {
-                    if (rowToUpdate && Number(rowToUpdate.installments || 1) <= 1) {
-                      rowToUpdate.installments = pubInstCount;
-                    }
-                    updatedLocal = updatedLocal.map(s => s.id === targetSaleId && Number(s.installments || 1) <= 1 ? { ...s, installments: pubInstCount } : s);
+                const rowToUpdate = dataById.get(targetSaleId);
+                const cloudToUpdate = cloudSalesMap.get(targetSaleId);
+                const pubFreq = normalizeInstallmentFrequency(sig.sale_data?.sale?.installment_frequency);
+                const pubFirstDate = sig.sale_data?.sale?.first_installment_date;
+                const pubInstCount = Math.round(Number(sig.sale_data?.sale?.installments || 0));
+
+                if (pubInstCount > 1 && !isExplicitSingleInstallmentOverride(targetSaleId)) {
+                  if (rowToUpdate && Number(rowToUpdate.installments || 1) <= 1) rowToUpdate.installments = pubInstCount;
+                  if (cloudToUpdate && Number(cloudToUpdate.installments || 1) <= 1) cloudToUpdate.installments = pubInstCount;
+                  updatedLocal = updatedLocal.map(s => s.id === targetSaleId && Number(s.installments || 1) <= 1 ? { ...s, installments: pubInstCount } : s);
+                }
+
+                if (pubFreq && (pubFreq === 'Semanal' || pubFreq === 'Quinzenal')) {
+                  saveStoredInstallmentFrequency(targetSaleId, pubFreq, false);
+                  if (rowToUpdate && !isExplicitMensalOverride(targetSaleId)) rowToUpdate.installment_frequency = pubFreq;
+                  if (cloudToUpdate && !isExplicitMensalOverride(targetSaleId)) cloudToUpdate.installment_frequency = pubFreq;
+                  updatedLocal = updatedLocal.map(s => s.id === targetSaleId && !isExplicitMensalOverride(targetSaleId) ? { ...s, installment_frequency: pubFreq, first_installment_date: s.first_installment_date || pubFirstDate } : s);
+                }
+
+                if (sigData || sigAt || sigPhoto) {
+                  for (const targetObj of [rowToUpdate, cloudToUpdate]) {
+                    if (!targetObj) continue;
+                    if (sigData) targetObj.signature_data = sigData;
+                    if (sigAt) targetObj.signed_at = sigAt;
+                    if (sigIp) targetObj.signed_ip = sigIp;
+                    if (sigPhoto) targetObj.client_photo = sigPhoto;
+                    if (sigPhotoAt) targetObj.client_photo_captured_at = sigPhotoAt;
                   }
 
-                  if (pubFreq && (pubFreq === 'Semanal' || pubFreq === 'Quinzenal')) {
-                    saveStoredInstallmentFrequency(targetSaleId, pubFreq, false);
-                    if (rowToUpdate && !isExplicitMensalOverride(targetSaleId)) {
-                      rowToUpdate.installment_frequency = pubFreq;
+                  updatedLocal = updatedLocal.map(s => s.id === targetSaleId ? {
+                    ...s,
+                    ...(sigData ? { signature_data: sigData } : {}),
+                    ...(sigAt ? { signed_at: sigAt } : {}),
+                    ...(sigIp ? { signed_ip: sigIp } : {}),
+                    ...(sigPhoto ? { client_photo: sigPhoto } : {}),
+                    ...(sigPhotoAt ? { client_photo_captured_at: sigPhotoAt } : {}),
+                  } : s);
+
+                  if (sigPhoto && (rowToUpdate?.client_id || cloudToUpdate?.client_id || sig.sale_data?.client?.id)) {
+                    const targetClientId = rowToUpdate?.client_id || cloudToUpdate?.client_id || sig.sale_data?.client?.id;
+                    const localClients = updatedClientsCache || getLocalData('clients');
+                    const matchingClient = localClients.find((c: any) => c.id === targetClientId);
+                    if (matchingClient && !matchingClient.foto_cliente_url) {
+                      updatedClientsCache = localClients.map((c: any) =>
+                        c.id === targetClientId
+                          ? { ...c, foto_cliente_url: sigPhoto, foto_cliente_capturada_em: sigPhotoAt || sigAt || new Date().toISOString() }
+                          : c
+                      );
                     }
-                    updatedLocal = updatedLocal.map(s => s.id === targetSaleId && !isExplicitMensalOverride(targetSaleId) ? { ...s, installment_frequency: pubFreq, first_installment_date: s.first_installment_date || pubFirstDate } : s);
                   }
 
-                  if (sigData || sigAt || sigPhoto) {
-                    if (rowToUpdate) {
-                      if (sigData) rowToUpdate.signature_data = sigData;
-                      if (sigAt) rowToUpdate.signed_at = sigAt;
-                      if (sigIp) rowToUpdate.signed_ip = sigIp;
-                      if (sigPhoto) rowToUpdate.client_photo = sigPhoto;
-                      if (sigPhotoAt) rowToUpdate.client_photo_captured_at = sigPhotoAt;
-                    }
-
-                    updatedLocal = updatedLocal.map(s => s.id === targetSaleId ? {
-                      ...s,
+                  if (sigData || sigAt) {
+                    const healPayload: Record<string, any> = {
                       ...(sigData ? { signature_data: sigData } : {}),
                       ...(sigAt ? { signed_at: sigAt } : {}),
                       ...(sigIp ? { signed_ip: sigIp } : {}),
                       ...(sigPhoto ? { client_photo: sigPhoto } : {}),
                       ...(sigPhotoAt ? { client_photo_captured_at: sigPhotoAt } : {}),
-                    } : s);
-
-                    if (sigPhoto && (rowToUpdate?.client_id || sig.sale_data?.client?.id)) {
-                      const targetClientId = rowToUpdate?.client_id || sig.sale_data?.client?.id;
-                      const localClients = getLocalData('clients');
-                      const matchingClient = localClients.find((c: any) => c.id === targetClientId);
-                      if (matchingClient && !matchingClient.foto_cliente_url) {
-                        const updatedClients = localClients.map((c: any) =>
-                          c.id === targetClientId
-                            ? { ...c, foto_cliente_url: sigPhoto, foto_cliente_capturada_em: sigPhotoAt || sigAt || new Date().toISOString() }
-                            : c
-                        );
-                        setLocalData('clients', updatedClients);
-                      }
-                    }
-
-                    try {
-                      await supabase.from('sales').update({
-                        signature_data: sigData,
-                        signed_at: sigAt,
-                        signed_ip: sigIp
-                      }).eq('id', targetSaleId);
-                    } catch (e) {}
-                  }
-
-                  const sigPromCfg = sig.sale_data?.promissoryConfig || sig.sale_data?.sale?.promissory_config;
-                  const sigSnap = sig.sale_data?.formalizationSnapshot || sig.sale_data?.sale?.formalization_snapshot;
-                  const sigHist = sig.sale_data?.formalizationHistory || sig.sale_data?.sale?.formalization_history;
-                  const sigVer = sig.sale_data?.documentVersion || sig.sale_data?.sale?.document_version;
-                  if (sigPromCfg || sigSnap || sigHist || sigVer) {
-                    if (rowToUpdate) {
-                      if (sigPromCfg) rowToUpdate.promissory_config = sigPromCfg;
-                      if (sigVer) rowToUpdate.document_version = sigVer;
-                      if (sigSnap) rowToUpdate.formalization_snapshot = sigSnap;
-                      if (sigHist) rowToUpdate.formalization_history = sigHist;
-                    }
-                    updatedLocal = updatedLocal.map(s => s.id === targetSaleId ? {
-                      ...s,
-                      ...(sigPromCfg ? { promissory_config: sigPromCfg } : {}),
-                      ...(sigVer ? { document_version: sigVer } : {}),
-                      ...(sigSnap ? { formalization_snapshot: sigSnap } : {}),
-                      ...(sigHist ? { formalization_history: sigHist } : {}),
-                    } : s);
-                    if (sigPromCfg) saveStoredPromissoryConfig(targetSaleId, sigPromCfg);
-                    saveStoredFormalizationState(targetSaleId, {
-                      ...(sigVer ? { document_version: sigVer } : {}),
-                      ...(sigSnap ? { formalization_snapshot: sigSnap } : {}),
-                      ...(sigHist ? { formalization_history: sigHist } : {}),
-                      ...(sigPromCfg ? { promissory_config: sigPromCfg } : {}),
-                    });
+                    };
+                    void supabase.from('sales').update(healPayload).eq('id', targetSaleId);
                   }
                 }
-                setLocalData('sales', updatedLocal);
-              }
-            }
 
-            // 2. Rate-limited secondary fallback for unresolved IDs (avoids N-request HTTP waterfall on every refetch)
-            const unresolvedSyncIds = pendingSyncIds.filter((id) => !resolvedViaBatch.has(id));
-            const nowSweep = Date.now();
-            if (unresolvedSyncIds.length > 0 && nowSweep - lastPublicSalesExpressSweepTs > 30000) {
-              lastPublicSalesExpressSweepTs = nowSweep;
-              const batchSlice = unresolvedSyncIds.slice(0, 8);
-              await Promise.all(batchSlice.map(async (saleId) => {
-                try {
-                  const url = getCloudApiUrl(`/api/public-sales/${saleId}?t=${nowSweep}`);
-                  const res = await fetch(url, { cache: 'no-store' });
-                  if (res.ok) {
-                    const json = await res.json();
-                    const sigData = json?.signature_data || json?.sale_data?.signatureInfo?.signature_data;
-                    const sigAt = json?.signed_at || json?.sale_data?.signatureInfo?.signed_at;
-                    const sigIp = json?.signed_ip || json?.sale_data?.signatureInfo?.signed_ip;
-                    const sigPhoto = json?.client_photo || json?.sale_data?.client_photo || json?.sale_data?.signatureInfo?.client_photo || json?.client?.foto_cliente_url;
-                    const sigPhotoAt = json?.client_photo_captured_at || json?.sale_data?.client_photo_captured_at || json?.sale_data?.signatureInfo?.client_photo_captured_at || json?.client?.foto_cliente_capturada_em;
-
-                    const rowToUpdate = dataById.get(saleId);
-                    if (sigData || sigAt || sigPhoto) {
-                      if (rowToUpdate) {
-                        if (sigData) rowToUpdate.signature_data = sigData;
-                        if (sigAt) rowToUpdate.signed_at = sigAt;
-                        if (sigIp) rowToUpdate.signed_ip = sigIp;
-                        if (sigPhoto) rowToUpdate.client_photo = sigPhoto;
-                        if (sigPhotoAt) rowToUpdate.client_photo_captured_at = sigPhotoAt;
-                      }
-                      const localSales = getLocalData('sales');
-                      setLocalData('sales', localSales.map(s => s.id === saleId ? {
-                        ...s,
-                        ...(sigData ? { signature_data: sigData } : {}),
-                        ...(sigAt ? { signed_at: sigAt } : {}),
-                        ...(sigIp ? { signed_ip: sigIp } : {}),
-                        ...(sigPhoto ? { client_photo: sigPhoto } : {}),
-                        ...(sigPhotoAt ? { client_photo_captured_at: sigPhotoAt } : {}),
-                      } : s));
-                      
-                      if (sigData || sigAt) {
-                        await supabase.from('sales').update({
-                          signature_data: sigData,
-                          signed_at: sigAt,
-                          signed_ip: sigIp
-                        }).eq('id', saleId);
-                      }
-                    }
+                const sigPromCfg = sig.sale_data?.promissoryConfig || sig.sale_data?.sale?.promissory_config;
+                const sigSnap = sig.sale_data?.formalizationSnapshot || sig.sale_data?.sale?.formalization_snapshot;
+                const sigHist = sig.sale_data?.formalizationHistory || sig.sale_data?.sale?.formalization_history;
+                const sigVer = sig.sale_data?.documentVersion || sig.sale_data?.sale?.document_version;
+                if (sigPromCfg || sigSnap || sigHist || sigVer) {
+                  for (const targetObj of [rowToUpdate, cloudToUpdate]) {
+                    if (!targetObj) continue;
+                    if (sigPromCfg) targetObj.promissory_config = sigPromCfg;
+                    if (sigVer) targetObj.document_version = sigVer;
+                    if (sigSnap) targetObj.formalization_snapshot = sigSnap;
+                    if (sigHist) targetObj.formalization_history = sigHist;
                   }
-                } catch (err) {}
-              }));
+                  updatedLocal = updatedLocal.map(s => s.id === targetSaleId ? {
+                    ...s,
+                    ...(sigPromCfg ? { promissory_config: sigPromCfg } : {}),
+                    ...(sigVer ? { document_version: sigVer } : {}),
+                    ...(sigSnap ? { formalization_snapshot: sigSnap } : {}),
+                    ...(sigHist ? { formalization_history: sigHist } : {}),
+                  } : s);
+                  if (sigPromCfg) saveStoredPromissoryConfig(targetSaleId, sigPromCfg);
+                  saveStoredFormalizationState(targetSaleId, {
+                    ...(sigVer ? { document_version: sigVer } : {}),
+                    ...(sigSnap ? { formalization_snapshot: sigSnap } : {}),
+                    ...(sigHist ? { formalization_history: sigHist } : {}),
+                    ...(sigPromCfg ? { promissory_config: sigPromCfg } : {}),
+                  });
+                }
+              }
+
+              if (updatedClientsCache) {
+                setLocalData('clients', updatedClientsCache, true);
+              }
+              setLocalData('sales', updatedLocal, true);
             }
           } catch (e) {
             console.error("Signature/Payment sync error:", e);
@@ -3354,43 +3515,76 @@ export const db = {
           .map(row => {
             const localItem = finalLocalMap.get(row.id);
             const cloudItem = cloudSalesMap.get(row.id);
+            const parsePay = (val: any): Record<string, any> => {
+              if (!val) return {};
+              try {
+                const parsed = typeof val === 'string' ? JSON.parse(val || '{}') : val;
+                return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+              } catch {
+                return {};
+              }
+            };
+            const extractPayVal = (val: any) =>
+              val && typeof val === 'object' ? (val.paid === false ? 0 : Number(val.amount) || 0) : Number(val) || 0;
+
+            const rowCust = parsePay(row.custom_payments);
+            const cloudCust = parsePay(cloudItem?.custom_payments);
+            const localCust = parsePay(localItem?.custom_payments);
+            const hasRowCustData = Object.keys(rowCust).length > 0;
+            const hasCloudCustData = Object.keys(cloudCust).length > 0;
+            const hasLocalCustData = Object.keys(localCust).length > 0;
+
             const localTimeMs = localItem?.updated_at ? new Date(localItem.updated_at).getTime() : 0;
             const rowTimeMs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
-            const isRowNewer = rowTimeMs > localTimeMs + 500;
-            const isLocalNewer = localTimeMs > rowTimeMs + 500;
+            const cloudTimeMs = cloudItem?.updated_at ? new Date(cloudItem.updated_at).getTime() : 0;
+            const isRowNewer = rowTimeMs > localTimeMs + 500 && rowTimeMs >= cloudTimeMs;
+            const isCloudNewer = cloudTimeMs > localTimeMs + 500 && cloudTimeMs > rowTimeMs;
+            const isLocalNewer = localTimeMs > Math.max(rowTimeMs, cloudTimeMs) + 500;
 
-            const instPaid = isRowNewer && row.installments_paid !== undefined && row.installments_paid !== null
-              ? row.installments_paid
-              : isLocalNewer && localItem?.installments_paid !== undefined && localItem?.installments_paid !== null
+            const instPaid = isLocalNewer && localItem?.installments_paid !== undefined && localItem?.installments_paid !== null
               ? localItem.installments_paid
-              : (row.installments_paid !== undefined && row.installments_paid !== null)
+              : isCloudNewer && cloudItem?.installments_paid !== undefined && cloudItem?.installments_paid !== null
+              ? cloudItem.installments_paid
+              : isRowNewer && row.installments_paid !== undefined && row.installments_paid !== null
               ? row.installments_paid
-              : (localItem?.installments_paid ?? cloudItem?.installments_paid ?? 0);
+              : (localItem?.installments_paid ?? cloudItem?.installments_paid ?? row.installments_paid ?? 0);
             
-            let customPayments = row.custom_payments || localItem?.custom_payments || cloudItem?.custom_payments;
+            let customPayments = row.custom_payments || cloudItem?.custom_payments || localItem?.custom_payments;
             try {
-              const rowCust = typeof row.custom_payments === 'string' ? JSON.parse(row.custom_payments || '{}') : (row.custom_payments || {});
-              const localCust = typeof localItem?.custom_payments === 'string' ? JSON.parse(localItem.custom_payments || '{}') : (localItem?.custom_payments || {});
-              
               const mergedCust: Record<string, any> = {};
-              const allKeys = Array.from(new Set([...Object.keys(rowCust), ...Object.keys(localCust)]));
+              const allKeys = Array.from(new Set([...Object.keys(rowCust), ...Object.keys(cloudCust), ...Object.keys(localCust)]));
+              const isCloudNewerThanLocal = cloudTimeMs > localTimeMs + 500;
+              const isLocalNewerThanCloud = localTimeMs > cloudTimeMs + 500;
               for (const key of allKeys) {
                 const hasR = Object.prototype.hasOwnProperty.call(rowCust, key);
+                const hasC = Object.prototype.hasOwnProperty.call(cloudCust, key);
                 const hasL = Object.prototype.hasOwnProperty.call(localCust, key);
-                const rVal = Number(rowCust[key]) || 0;
-                const lVal = Number(localCust[key]) || 0;
-                if (isRowNewer) {
-                  mergedCust[key] = hasR ? rVal : lVal;
-                } else if (isLocalNewer) {
-                  mergedCust[key] = hasL ? lVal : rVal;
+                const rVal = extractPayVal(rowCust[key]);
+                const cVal = extractPayVal(cloudCust[key]);
+                const lVal = extractPayVal(localCust[key]);
+                if (isLocalNewer) {
+                  mergedCust[key] = hasL ? lVal : (hasC ? cVal : rVal);
+                } else if (isCloudNewer) {
+                  mergedCust[key] = hasC ? cVal : (hasR ? rVal : lVal);
+                } else if (isRowNewer) {
+                  if (hasRowCustData && hasR) {
+                    mergedCust[key] = rVal;
+                  } else if (isCloudNewerThanLocal && hasCloudCustData && hasC) {
+                    mergedCust[key] = cVal;
+                  } else if (isLocalNewerThanCloud && hasLocalCustData && hasL) {
+                    mergedCust[key] = lVal;
+                  } else {
+                    mergedCust[key] = Math.max(rVal, cVal, lVal);
+                  }
                 } else {
-                  mergedCust[key] = rVal > 0 ? rVal : (lVal > 0 ? lVal : (hasR ? rVal : lVal));
+                  mergedCust[key] = Math.max(rVal, cVal, lVal);
                 }
               }
-              if (Object.keys(mergedCust).length > 0 || row.custom_payments !== undefined || localItem?.custom_payments !== undefined) {
+              if (Object.keys(mergedCust).length > 0 || row.custom_payments !== undefined || cloudItem?.custom_payments !== undefined || localItem?.custom_payments !== undefined) {
                 customPayments = JSON.stringify(mergedCust);
-                if (typeof window !== 'undefined') {
-                  localStorage.setItem(`inst_payments_${row.id}`, JSON.stringify(mergedCust));
+                if (typeof window !== 'undefined' && Object.keys(mergedCust).length > 0) {
+                  safeSetLocalStorage(`inst_payments_${row.id}`, customPayments);
+                  primeCachedLocalJson(`inst_payments_${row.id}`, customPayments, mergedCust);
                 }
               }
             } catch (e) {}
@@ -3429,9 +3623,9 @@ export const db = {
             const newestSourceWithFirstDate = [...orderedSources].reverse().find(s => Boolean(s.item?.first_installment_date));
             const firstInstDate = newestSourceWithFirstDate?.item?.first_installment_date || localItem?.first_installment_date || cloudItem?.first_installment_date || row.first_installment_date;
 
-            const signatureData = row.signature_data || localItem?.signature_data || cloudItem?.signature_data;
-            const signedAt = row.signed_at || localItem?.signed_at || cloudItem?.signed_at;
-            const signedIp = row.signed_ip || localItem?.signed_ip || cloudItem?.signed_ip;
+            const signatureData = pickBestSaleSignature(row, cloudItem, localItem);
+            const signedAt = row.signed_at || cloudItem?.signed_at || localItem?.signed_at;
+            const signedIp = row.signed_ip || cloudItem?.signed_ip || localItem?.signed_ip;
 
             const storedPromCfg = getStoredPromissoryConfig(row.id);
             const storedForm = getStoredFormalizationState(row.id);
@@ -3475,9 +3669,53 @@ export const db = {
             const instCount = resolveBestInstallments(c.id, c, localItem);
             if (instCount > 1) saveStoredInstallmentCount(c.id, instCount, false);
             const firstDate = (lTime > cTime ? localItem?.first_installment_date : c.first_installment_date) || c.first_installment_date || localItem?.first_installment_date;
+
+            const parseCloudPay = (val: any): Record<string, any> => {
+              if (!val) return {};
+              try {
+                const p = typeof val === 'string' ? JSON.parse(val || '{}') : val;
+                return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+              } catch {
+                return {};
+              }
+            };
+            const extractVal = (val: any) =>
+              val && typeof val === 'object' ? (val.paid === false ? 0 : Number(val.amount) || 0) : Number(val) || 0;
+            const cCust = parseCloudPay(c.custom_payments);
+            const lCust = parseCloudPay(localItem?.custom_payments);
+            const mergedCust: Record<string, any> = {};
+            const allKeys = Array.from(new Set([...Object.keys(cCust), ...Object.keys(lCust)]));
+            const isCNewer = cTime > lTime + 500;
+            const isLNewer = lTime > cTime + 500;
+            for (const key of allKeys) {
+              const hasC = Object.prototype.hasOwnProperty.call(cCust, key);
+              const hasL = Object.prototype.hasOwnProperty.call(lCust, key);
+              const cVal = extractVal(cCust[key]);
+              const lVal = extractVal(lCust[key]);
+              if (isLNewer) mergedCust[key] = hasL ? lVal : cVal;
+              else if (isCNewer) mergedCust[key] = hasC ? cVal : lVal;
+              else mergedCust[key] = Math.max(cVal, lVal);
+            }
+            const resolvedCustomPayments =
+              Object.keys(mergedCust).length > 0 ? JSON.stringify(mergedCust) : merged.custom_payments;
+            if (typeof window !== 'undefined' && Object.keys(mergedCust).length > 0 && resolvedCustomPayments) {
+              safeSetLocalStorage(`inst_payments_${c.id}`, resolvedCustomPayments);
+              primeCachedLocalJson(`inst_payments_${c.id}`, resolvedCustomPayments, mergedCust);
+            }
+            const resolvedInstPaid = isLNewer && localItem?.installments_paid !== undefined
+              ? localItem.installments_paid
+              : isCNewer && c.installments_paid !== undefined
+              ? c.installments_paid
+              : (merged.installments_paid ?? Math.max(Number(c.installments_paid || 0), Number(localItem?.installments_paid || 0)));
+
             return {
               ...merged,
+              signature_data: pickBestSaleSignature(c, localItem),
+              signed_at: c.signed_at || localItem?.signed_at || merged.signed_at,
+              signed_ip: c.signed_ip || localItem?.signed_ip || merged.signed_ip,
               installments: instCount,
+              installments_paid: resolvedInstPaid,
+              ...(resolvedCustomPayments !== undefined ? { custom_payments: resolvedCustomPayments } : {}),
               installment_frequency: freq,
               first_installment_date: firstDate
             };
@@ -3820,11 +4058,12 @@ export const db = {
         saveStoredInstallmentCount(id, explicitInstallments, true);
       }
 
-      // Persist custom payments to local store if provided
+      // Persist custom payments to local store & smartCache if provided
       if (data.custom_payments && typeof window !== 'undefined') {
         try {
           const paymentsStr = typeof data.custom_payments === 'string' ? data.custom_payments : JSON.stringify(data.custom_payments);
-          localStorage.setItem(`inst_payments_${id}`, paymentsStr);
+          safeSetLocalStorage(`inst_payments_${id}`, paymentsStr);
+          primeCachedLocalJson(`inst_payments_${id}`, paymentsStr);
         } catch (e) {}
       }
 
@@ -3956,13 +4195,15 @@ export const db = {
           Promise.resolve(
             supabase
               .from('public_sales')
-              .select('id, sale_data')
+              .select('*')
               .eq('id', id)
               .maybeSingle()
           ).then(async ({ data: pubRow }) => {
             if (pubRow && pubRow.sale_data && typeof pubRow.sale_data === 'object') {
+              const existingSigInfo = pubRow.sale_data.signatureInfo || undefined;
               const updatedSaleData = {
                 ...pubRow.sale_data,
+                ...(existingSigInfo ? { signatureInfo: existingSigInfo } : {}),
                 ...(data.promissory_config !== undefined ? { promissoryConfig: data.promissory_config } : {}),
                 ...(data.document_version !== undefined ? { documentVersion: data.document_version } : {}),
                 ...(data.formalization_snapshot !== undefined ? { formalizationSnapshot: data.formalization_snapshot } : {}),
@@ -3981,8 +4222,16 @@ export const db = {
                   ...(data.formalization_history !== undefined ? { formalization_history: data.formalization_history } : {})
                 }
               };
+              const preservedSigData =
+                (pubRow.signature_data && pubRow.signature_data !== '[truncated]' ? pubRow.signature_data : undefined) ||
+                existingSigInfo?.signature_data ||
+                (data.signature_data && data.signature_data !== '[truncated]' ? data.signature_data : undefined);
               await supabase.from('public_sales').update({
                 sale_data: updatedSaleData,
+                ...(preservedSigData ? { signature_data: preservedSigData } : {}),
+                ...(pubRow.signed_at || existingSigInfo?.signed_at ? { signed_at: pubRow.signed_at || existingSigInfo?.signed_at } : {}),
+                ...(pubRow.signed_ip || existingSigInfo?.signed_ip ? { signed_ip: pubRow.signed_ip || existingSigInfo?.signed_ip } : {}),
+                ...(pubRow.client_name || existingSigInfo?.client_name ? { client_name: pubRow.client_name || existingSigInfo?.client_name } : {}),
                 updated_at: nowIso
               }).eq('id', id);
             }

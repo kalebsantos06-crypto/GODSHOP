@@ -16,6 +16,7 @@ import { useAuth } from '../types/AuthContext';
 import { cn } from '../lib/utils';
 import { soundService } from '../utils/sound';
 import { notificationService } from '../services/notificationService';
+import { cancelBillingNotificationsForClient } from '../services/notifications';
 import { getNotificationConfig } from '../services/notificationPreferences';
 import { buildBillingPortfolioReport, formatDueDateBR, getBillingConfig } from '../services/billingService';
 import { formatBRL } from '../lib/formatCurrency';
@@ -792,9 +793,20 @@ Token de Cadastro: ${client.token_cadastro || 'Nenhum'}
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => db.clients.delete(id),
+    mutationFn: async (id: string) => {
+      const target = (clients || []).find((c: any) => c?.id === id);
+      const cachedSales = (queryClient.getQueryData(['sales']) as any[] | undefined) || [];
+      const clientSaleIds = cachedSales
+        .filter((s: any) => s?.id && (s.client_id === id || s.client?.id === id))
+        .map((s: any) => String(s.id));
+      await cancelBillingNotificationsForClient(id, target?.name, clientSaleIds).catch(() => {});
+      return db.clients.delete(id);
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['clients'] });
+      queryClient.invalidateQueries({ queryKey: ['sales'] });
+      queryClient.invalidateQueries({ queryKey: ['collection_snapshots'] });
+      queryClient.invalidateQueries({ queryKey: ['collection_history'] });
       toast.success('Cliente removido!');
     }
   });

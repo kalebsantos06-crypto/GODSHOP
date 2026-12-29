@@ -11,17 +11,21 @@ import {
   Sale,
 } from '../types';
 import {
+  buildClientLookupIndexes,
   CalculatedInstallment,
   distributeCents,
   fromCents,
   getCalculatedInstallments,
   getSaleClient,
+  isSaleClientDeleted,
   toCents,
 } from '../lib/dateUtils';
 import { formatBRL } from '../lib/formatCurrency';
 import { supabase } from '../lib/supabase';
 import { db } from './db';
 import { safeSetLocalStorage } from '../utils/imageStorageUtils';
+import { primeCachedLocalJson } from './smartCache';
+import { cancelBillingNotificationsForInstallment } from './notifications';
 
 export const BILLING_CONFIG_STORAGE_KEY = 'godshop_billing_config';
 export const BILLING_TEMPLATES_STORAGE_KEY = 'godshop_billing_templates';
@@ -559,8 +563,11 @@ export function buildBillingPortfolioReport(
   const withinToleranceInstallments: InstallmentBillingCalculation[] = [];
   const paidWithSnapshotInstallments: InstallmentBillingCalculation[] = [];
 
+  const clientIndexes = buildClientLookupIndexes(clients);
+
   for (const sale of sales || []) {
     if (!sale || !sale.id) continue;
+    if (isSaleClientDeleted(sale, clients, clientIndexes)) continue;
     const totalInst = Math.max(1, Math.round(Number(sale.installments) || 1));
     // Include installment/crediario sales (installments > 1 or remaining balance > 0)
     if (totalInst <= 1 && (!sale.installments || Number(sale.installments) <= 1)) {
@@ -571,7 +578,7 @@ export function buildBillingPortfolioReport(
 
     const client = getSaleClient(sale, clients);
     const productName = resolveSaleProductName(sale, iphones, consoles, products);
-    const installments = getCalculatedInstallments(sale);
+    const installments = getCalculatedInstallments(sale, undefined, snapshots);
 
     for (const inst of installments) {
       const calc = calculateInstallmentCharge(
@@ -584,7 +591,7 @@ export function buildBillingPortfolioReport(
         referenceDate
       );
 
-      if (calc.status === 'paid') {
+      if (calc.status === 'paid' || toCents(calc.pendingPrincipal) <= 0) {
         if (calc.frozen && calc.snapshotId) {
           paidWithSnapshotInstallments.push(calc);
         }
@@ -786,7 +793,11 @@ export async function confirmInstallmentPaymentWithFreeze(params: {
 
   if (typeof window !== 'undefined') {
     safeSetLocalStorage(`inst_payments_${sale.id}`, serializedPayments);
+    primeCachedLocalJson(`inst_payments_${sale.id}`, serializedPayments, paymentsMap);
   }
+
+  // Immediately clear Android notification bar & future alarms for this paid installment
+  cancelBillingNotificationsForInstallment(sale.id, calc.installmentIndex).catch(() => {});
 
   const updatedSale = await db.sales.update(sale.id, {
     installments_paid: countPaid,

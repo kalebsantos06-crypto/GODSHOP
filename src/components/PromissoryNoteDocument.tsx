@@ -3,7 +3,7 @@ import { formatBRL } from '../lib/formatCurrency';
 import { formatLongDatePtBR, formatShortDatePtBR, getPromissoryCentralParts } from '../lib/promissoryNote';
 import { downloadPromissoryElementAsPDF, printPromissoryElement } from '../lib/promissoryPdf';
 import SignatureDisplay from './SignatureDisplay';
-import { Download, Printer, ShieldCheck, CheckCircle2, AlertTriangle, Clock, FileText } from 'lucide-react';
+import { Download, Printer, ShieldCheck, CheckCircle2, Clock, FileText } from 'lucide-react';
 import type { DocumentFormalizationRecord, PromissoryBundle, PromissoryNoteItem } from '../types';
 
 interface SinglePromissoryCardProps {
@@ -35,9 +35,7 @@ export function SinglePromissoryCard({
 
   const canDisplaySignature =
     Boolean(signatureData) &&
-    (integrityStatus === 'formalized_valid' || integrityStatus === 'legacy_signed');
-
-  const isModified = integrityStatus === 'modified_after_signature';
+    integrityStatus !== 'unsigned';
 
   const handleDownloadOne = async () => {
     if (!cardWrapperRef.current) return;
@@ -321,18 +319,6 @@ export function SinglePromissoryCard({
               )}
             </div>
 
-            {isModified && (
-              <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-2.5 text-xs text-amber-900">
-                <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-bold">Condições alteradas após a assinatura anterior</p>
-                  <p className="text-[11px] text-amber-800">
-                    A assinatura da versão anterior não é aplicada automaticamente a valores ou vencimentos alterados. Emita a nova versão para nova formalização pelo cliente.
-                  </p>
-                </div>
-              </div>
-            )}
-
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-6 items-end pt-2">
               <div className="sm:col-span-8 flex flex-col items-center text-center">
                 <div className="min-h-[76px] flex items-center justify-center w-full mb-1.5">
@@ -343,10 +329,6 @@ export function SinglePromissoryCard({
                       alt="Assinatura Eletrônica do Emitente"
                       className="w-full max-w-[230px] h-auto object-contain"
                     />
-                  ) : isModified ? (
-                    <span className="text-[10px] text-amber-700 font-bold uppercase tracking-wider border border-amber-200 bg-amber-50 px-3 py-1.5 rounded-lg flex items-center gap-1.5">
-                      <AlertTriangle className="h-3.5 w-3.5" /> Pendente de Nova Formalização
-                    </span>
                   ) : (
                     <span className="text-[10px] text-slate-400 italic font-medium uppercase tracking-widest border border-slate-200 px-3 py-1.5 rounded-lg flex items-center gap-1.5">
                       <Clock className="h-3.5 w-3.5" /> Aguardando Assinatura do Emitente

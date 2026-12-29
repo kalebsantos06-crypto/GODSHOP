@@ -559,14 +559,30 @@ const mergeServerSalesRecord = (existingItem: any, item: any, now: string): any 
     }
   } catch {}
 
-  if (existingItem.signature_data && !item.signature_data) {
+  const hasExSig = Boolean(existingItem.signature_data && existingItem.signature_data !== '[truncated]');
+  const hasInSig = Boolean(item.signature_data && item.signature_data !== '[truncated]');
+  if (hasExSig && !hasInSig) {
     merged.signature_data = existingItem.signature_data;
-    merged.signed_at = existingItem.signed_at;
-    merged.signed_ip = existingItem.signed_ip;
-  } else if (item.signature_data) {
+    merged.signed_at = existingItem.signed_at || item.signed_at;
+    merged.signed_ip = existingItem.signed_ip || item.signed_ip;
+  } else if (hasInSig) {
     merged.signature_data = item.signature_data;
-    merged.signed_at = item.signed_at;
-    merged.signed_ip = item.signed_ip;
+    merged.signed_at = item.signed_at || existingItem.signed_at;
+    merged.signed_ip = item.signed_ip || existingItem.signed_ip;
+  } else if (!merged.signature_data || merged.signature_data === '[truncated]') {
+    const snapSig =
+      merged.formalization_snapshot?.signatureData ||
+      existingItem.formalization_snapshot?.signatureData ||
+      item.formalization_snapshot?.signatureData;
+    if (typeof snapSig === 'string' && snapSig.length > 10 && snapSig !== '[truncated]') {
+      merged.signature_data = snapSig;
+      merged.signed_at = merged.signed_at || merged.formalization_snapshot?.signedAt || existingItem.signed_at || item.signed_at;
+      merged.signed_ip = merged.signed_ip || merged.formalization_snapshot?.signedIp || existingItem.signed_ip || item.signed_ip;
+    } else if (!merged.signature_data && (existingItem.signature_data || item.signature_data)) {
+      merged.signature_data = item.signature_data || existingItem.signature_data;
+      merged.signed_at = item.signed_at || existingItem.signed_at;
+      merged.signed_ip = item.signed_ip || existingItem.signed_ip;
+    }
   }
 
   if (existingItem.iphone_id && !merged.iphone_id) merged.iphone_id = existingItem.iphone_id;
@@ -883,6 +899,19 @@ app.get("/api/cloud-db/stats", async (req, res) => {
     ]);
   }
   const db = filterDeletedItems(readCloudDb());
+  const pubSalesMap = readPublicSales();
+  let publicSalesSigned = 0;
+  let publicSalesUpdatedAt = "";
+  for (const entry of Object.values(pubSalesMap || {}) as any[]) {
+    if (!entry) continue;
+    const hasSig = Boolean(entry.signature_data || entry.signed_at || entry.signatureInfo?.signature_data || entry.signatureInfo?.signed_at);
+    if (hasSig) {
+      publicSalesSigned++;
+      const ts = String(entry.signed_at || entry.updated_at || "");
+      if (ts > publicSalesUpdatedAt) publicSalesUpdatedAt = ts;
+    }
+  }
+  const signedSales = (db.sales || []).filter((s: any) => Boolean(s?.signature_data || s?.signed_at)).length;
   res.json({
     success: true,
     stats: {
@@ -891,6 +920,9 @@ app.get("/api/cloud-db/stats", async (req, res) => {
       clients: (db.clients || []).length,
       suppliers: (db.suppliers || []).length,
       sales: (db.sales || []).length,
+      signed_sales: signedSales,
+      public_sales_signed: publicSalesSigned,
+      public_sales_updated_at: publicSalesUpdatedAt,
       prices: (db.prices || []).length,
       purchases: (db.purchases || []).length,
       products: (db.products || []).length,
@@ -946,6 +978,47 @@ app.get("/api/cloud-db/:table", async (req, res) => {
   res.json({ success: true, data: list });
 });
 
+function mergeServerPublicSalesRecord(existingItem: any, item: any, now: string): any {
+  const exTime = parseServerTimestampMs(existingItem.updated_at || existingItem.created_at);
+  const inTime = parseServerTimestampMs(item.updated_at || item.created_at);
+  const merged = inTime >= exTime ? { ...existingItem, ...item } : { ...item, ...existingItem };
+
+  const resetRequested = Boolean(item.resetActiveSignatureForNewVersion || item.sale_data?.resetActiveSignatureForNewVersion);
+  if (!resetRequested) {
+    const exSig = existingItem.signature_data && existingItem.signature_data !== '[truncated]'
+      ? existingItem.signature_data
+      : (existingItem.sale_data?.signatureInfo?.signature_data || existingItem.sale_data?.signature_data);
+    const inSig = item.signature_data && item.signature_data !== '[truncated]'
+      ? item.signature_data
+      : (item.sale_data?.signatureInfo?.signature_data || item.sale_data?.signature_data);
+
+    if (exSig && !inSig) {
+      merged.signature_data = exSig;
+      merged.signed_at = existingItem.signed_at || item.signed_at;
+      merged.signed_ip = existingItem.signed_ip || item.signed_ip;
+      merged.client_name = existingItem.client_name || item.client_name;
+    }
+
+    if (existingItem.sale_data || item.sale_data) {
+      const exSaleData = existingItem.sale_data || {};
+      const inSaleData = item.sale_data || {};
+      merged.sale_data = {
+        ...exSaleData,
+        ...inSaleData,
+        ...(exSaleData.signatureInfo && !inSaleData.signatureInfo ? { signatureInfo: exSaleData.signatureInfo } : {}),
+        ...(exSaleData.signature_data && !inSaleData.signature_data ? { signature_data: exSaleData.signature_data } : {}),
+        ...(exSaleData.formalizationSnapshot && !inSaleData.formalizationSnapshot ? { formalizationSnapshot: exSaleData.formalizationSnapshot } : {}),
+        ...(Array.isArray(exSaleData.formalizationHistory) && (!Array.isArray(inSaleData.formalizationHistory) || inSaleData.formalizationHistory.length === 0)
+          ? { formalizationHistory: exSaleData.formalizationHistory }
+          : {}),
+      };
+    }
+  }
+
+  merged.updated_at = (inTime >= exTime ? item.updated_at : existingItem.updated_at) || now;
+  return merged;
+}
+
 // 5. Upsert item in specific table
 app.post("/api/cloud-db/:table", async (req, res) => {
   const { table } = req.params;
@@ -971,6 +1044,8 @@ app.post("/api/cloud-db/:table", async (req, res) => {
     const existingItem = db[table][existingIdx];
     if (table === "sales") {
       savedRecord = mergeServerSalesRecord(existingItem, stampedItem, now);
+    } else if (table === "public_sales") {
+      savedRecord = mergeServerPublicSalesRecord(existingItem, stampedItem, now);
     } else {
       const exTime = parseServerTimestampMs(existingItem.updated_at || existingItem.created_at);
       const inTime = parseServerTimestampMs(stampedItem.updated_at);
@@ -1035,6 +1110,8 @@ app.put("/api/cloud-db/:table/:id", async (req, res) => {
     const existingItem = db[table][existingIdx];
     savedRecord = table === "sales"
       ? mergeServerSalesRecord(existingItem, stampedUpdates, now)
+      : table === "public_sales"
+      ? mergeServerPublicSalesRecord(existingItem, stampedUpdates, now)
       : { ...existingItem, ...stampedUpdates, updated_at: stampedUpdates.updated_at };
     db[table][existingIdx] = savedRecord;
   } else {
@@ -1436,6 +1513,23 @@ async function injectMetaTags(template: string, url: string): Promise<string> {
   return template;
 }
 
+// Batch endpoint to list signed public sales in one fast request
+app.get("/api/public-sales", (_req, res) => {
+  const sales = readPublicSales();
+  const signedOnly = String(_req.query.signed || "") === "1";
+  const list = Object.values(sales || {}).filter((entry: any) => {
+    if (!entry || !entry.id) return false;
+    if (!signedOnly) return true;
+    return Boolean(
+      entry.signature_data ||
+      entry.signed_at ||
+      entry.signatureInfo?.signature_data ||
+      entry.signatureInfo?.signed_at
+    );
+  });
+  return res.json({ success: true, data: list });
+});
+
 // Public clients can get document details to read before signing
 app.get("/api/public-sales/:id", async (req, res) => {
   const { id } = req.params;
@@ -1476,9 +1570,7 @@ app.post("/api/public-sales/:id/sign", async (req, res) => {
   }
 
   const sales = readPublicSales();
-  let data = sales[id];
-
-  // Missing from local public_sales -> handled locally without external Supabase fetch
+  let data = sales[id] || (await fetchSaleData(id));
 
   if (!data) {
     return res.status(404).json({ error: "Documento de garantia não localizado." });
@@ -1567,33 +1659,48 @@ app.post("/api/public-sales/:id/sign", async (req, res) => {
 
   // Also update cloud_database.json sales and clients tables (linking client photo back to client registry)
   let linkedClientId: string | null = data.client?.id || data.sale?.client_id || null;
+  let updatedCloudSaleRecord: any = null;
   try {
     const cloudDb = readCloudDb();
     let cloudChanged = false;
     if (cloudDb && Array.isArray(cloudDb.sales)) {
       const saleIndex = cloudDb.sales.findIndex((s: any) => s.id === id);
+      const signaturePatch = {
+        signature_data: data.signature_data,
+        signed_at: data.signed_at,
+        signed_ip: data.signed_ip,
+        client_name: data.client_name,
+        ...(validClientPhoto ? {
+          client_photo: validClientPhoto,
+          client_photo_captured_at: resolvedPhotoAt,
+        } : {}),
+        witness1_name: data.witness1_name,
+        witness1_cpf: data.witness1_cpf,
+        witness1_signature: data.witness1_signature,
+        witness2_name: data.witness2_name,
+        witness2_cpf: data.witness2_cpf,
+        witness2_signature: data.witness2_signature,
+        ...(data.documentVersion ? { document_version: data.documentVersion } : {}),
+        ...(data.formalizationSnapshot ? { formalization_snapshot: data.formalizationSnapshot } : {}),
+        ...(data.formalizationHistory ? { formalization_history: data.formalizationHistory } : {}),
+        updated_at: new Date().toISOString(),
+      };
       if (saleIndex !== -1) {
         linkedClientId = linkedClientId || cloudDb.sales[saleIndex].client_id || null;
         cloudDb.sales[saleIndex] = {
           ...cloudDb.sales[saleIndex],
-          signature_data: data.signature_data,
-          signed_at: data.signed_at,
-          signed_ip: data.signed_ip,
-          client_name: data.client_name,
-          ...(validClientPhoto ? {
-            client_photo: validClientPhoto,
-            client_photo_captured_at: resolvedPhotoAt,
-          } : {}),
-          witness1_name: data.witness1_name,
-          witness1_cpf: data.witness1_cpf,
-          witness1_signature: data.witness1_signature,
-          witness2_name: data.witness2_name,
-          witness2_cpf: data.witness2_cpf,
-          witness2_signature: data.witness2_signature,
-          ...(data.documentVersion ? { document_version: data.documentVersion } : {}),
-          ...(data.formalizationSnapshot ? { formalization_snapshot: data.formalizationSnapshot } : {}),
-          ...(data.formalizationHistory ? { formalization_history: data.formalizationHistory } : {})
+          ...signaturePatch,
         };
+        updatedCloudSaleRecord = cloudDb.sales[saleIndex];
+        cloudChanged = true;
+      } else if (data.sale && typeof data.sale === 'object') {
+        const synthesized = {
+          ...data.sale,
+          id,
+          ...signaturePatch,
+        };
+        cloudDb.sales.push(synthesized);
+        updatedCloudSaleRecord = synthesized;
         cloudChanged = true;
       }
     }
@@ -1627,6 +1734,13 @@ app.post("/api/public-sales/:id/sign", async (req, res) => {
     }
   } catch (err) {
     console.warn("Could not sync signature/photo to cloud_database.json:", err);
+  }
+
+  if (isMirrorBridgeEnabled(req)) {
+    void mirrorMutationToUpstream(`/api/public-sales/${encodeURIComponent(id)}/sign`, "POST", req.body);
+    if (updatedCloudSaleRecord) {
+      void mirrorMutationToUpstream(`/api/cloud-db/sales/${encodeURIComponent(id)}`, "PUT", updatedCloudSaleRecord);
+    }
   }
 
   // Signature and photo persisted to public_sales and cloud_database.json above
@@ -2736,6 +2850,9 @@ async function startServer() {
       .then((vite) => {
         resolvedViteMiddlewares = vite.middlewares;
         console.log("[Server] Vite dev middleware ready.");
+        if (typeof vite.warmupRequest === "function") {
+          vite.warmupRequest("/src/main.tsx").catch(() => {});
+        }
         return vite.middlewares;
       })
       .catch((err) => {
@@ -2784,12 +2901,20 @@ async function startServer() {
   }
 
   if (!process.env.VERCEL) {
+    let portRetried = false;
     const server = app.listen(PORT, "0.0.0.0", () => {
       console.log(`Server running on http://0.0.0.0:${PORT}`);
     });
 
     server.on('error', (err: any) => {
-      if (err.code === 'EADDRINUSE') {
+      if (err.code === 'EADDRINUSE' && !portRetried) {
+        portRetried = true;
+        console.warn(`Port ${PORT} busy during restart, retrying in 500ms...`);
+        setTimeout(() => {
+          server.close();
+          server.listen(PORT, "0.0.0.0");
+        }, 500);
+      } else if (err.code === 'EADDRINUSE') {
         console.error(`Port ${PORT} is already in use. Another instance may be running.`);
       } else {
         console.error('Server error:', err);

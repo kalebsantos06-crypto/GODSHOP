@@ -1,9 +1,9 @@
 import { Capacitor } from '@capacitor/core';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
-import { Share } from '@capacitor/share';
 import { saveAs } from 'file-saver';
 import { toast } from 'sonner';
 import { checkAndRequestStoragePermission } from '../utils/permissionUtils';
+import { saveBackupUsingNativeFolderPicker, shareBackupToAllApps } from './nativeBackupSaver';
 
 export interface LocalBackupItem {
   id: string;
@@ -323,51 +323,78 @@ export const localBackupStorage = {
   },
 
   /**
-   * Exporta ou compartilha um arquivo de backup individual
+   * Exporta um backup permitindo escolher qualquer pasta no aparelho (SAF)
+   * ou abrir o seletor universal com todos os aplicativos instalados.
    */
-  async exportOrShareBackup(item: LocalBackupItem): Promise<boolean> {
+  async exportOrShareBackup(
+    item: LocalBackupItem,
+    mode: 'picker' | 'share_all' = 'picker'
+  ): Promise<boolean> {
     const content = await this.readBackupContent(item);
+    const safeName = item.name.endsWith('.json') ? item.name : `${item.name}.json`;
+
+    if (mode === 'picker' && content) {
+      const pickerStatus = await saveBackupUsingNativeFolderPicker(safeName, content);
+      if (pickerStatus === 'saved') {
+        toast.success(`Backup "${safeName}" salvo na pasta selecionada!`);
+        return true;
+      }
+      if (pickerStatus === 'cancelled') {
+        return true;
+      }
+    }
 
     if (Capacitor.isNativePlatform()) {
       try {
-        const hasPerm = await checkAndRequestStoragePermission();
-        if (!hasPerm) return false;
+        await checkAndRequestStoragePermission().catch(() => false);
 
-        let fileExists = false;
+        let targetDir = Directory.Documents;
+        let fileUri: { uri?: string } | null = null;
+
         try {
-          await Filesystem.stat({
-            path: item.name,
-            directory: Directory.Documents,
-          });
-          fileExists = true;
+          let fileExists = false;
+          try {
+            await Filesystem.stat({ path: safeName, directory: targetDir });
+            fileExists = true;
+          } catch {
+            fileExists = false;
+          }
+
+          if (!fileExists && content) {
+            await Filesystem.writeFile({
+              path: safeName,
+              data: content,
+              directory: targetDir,
+              encoding: Encoding.UTF8,
+              recursive: true,
+            });
+          }
+
+          fileUri = await Filesystem.getUri({ path: safeName, directory: targetDir });
         } catch {
-          fileExists = false;
+          if (content) {
+            targetDir = Directory.Cache;
+            await Filesystem.writeFile({
+              path: safeName,
+              data: content,
+              directory: targetDir,
+              encoding: Encoding.UTF8,
+              recursive: true,
+            });
+            fileUri = await Filesystem.getUri({ path: safeName, directory: targetDir });
+          }
         }
-
-        if (!fileExists && content) {
-          await Filesystem.writeFile({
-            path: item.name,
-            data: content,
-            directory: Directory.Documents,
-            encoding: Encoding.UTF8,
-            recursive: true,
-          });
-        }
-
-        const fileUri = await Filesystem.getUri({
-          path: item.name,
-          directory: Directory.Documents,
-        });
 
         if (fileUri && fileUri.uri) {
-          await Share.share({
-            title: `Backup GODSHOP - ${item.name}`,
-            text: `Arquivo de backup ${item.name}`,
-            url: fileUri.uri,
-            dialogTitle: 'Exportar / Salvar Backup',
-          });
-          toast.success('Exportação/compartilhamento aberto com sucesso!');
-          return true;
+          const opened = await shareBackupToAllApps(
+            fileUri.uri,
+            safeName,
+            `Backup GODSHOP - ${safeName}`
+          );
+          if (opened) {
+            toast.success('Seletor de aplicativos aberto!');
+            return true;
+          }
         }
       } catch (shareErr: any) {
         const msg = String(shareErr?.message || '').toLowerCase();
@@ -386,8 +413,8 @@ export const localBackupStorage = {
     }
 
     try {
-      triggerFileDownload(content, item.name.endsWith('.json') ? item.name : `${item.name}.json`);
-      toast.success(`Backup "${item.name}" exportado com sucesso!`);
+      triggerFileDownload(content, safeName);
+      toast.success(`Backup "${safeName}" exportado com sucesso!`);
       return true;
     } catch (webErr) {
       console.error('Erro ao baixar backup:', webErr);

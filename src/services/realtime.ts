@@ -1,4 +1,5 @@
 import { QueryClient } from '@tanstack/react-query';
+import { invalidateReadCache } from './smartCache';
 
 let isConnected = false;
 let pollTimeout: any = null;
@@ -46,6 +47,9 @@ function buildStatsSignature(stats: any): string {
   return JSON.stringify({
     u: stats.updated_at || '',
     s: Number(stats.sales || 0),
+    ss: Number(stats.signed_sales || 0),
+    ps: Number(stats.public_sales_signed || 0),
+    psu: stats.public_sales_updated_at || '',
     c: Number(stats.clients || 0),
     i: Number(stats.iphones || 0),
     co: Number(stats.consoles || 0),
@@ -68,6 +72,7 @@ function buildStatsSignature(stats: any): string {
 }
 
 function invalidateAllAppQueries(queryClient: QueryClient) {
+  invalidateReadCache();
   const keys = [
     'sales',
     'public_sales',
@@ -129,6 +134,7 @@ export function initRealtimeSync(queryClient: QueryClient) {
     broadcastChannel.onmessage = (event) => {
       if (event.data && event.data.type === 'LOCAL_DATA_CHANGED' && event.data.senderId !== TAB_ID) {
         if (event.data.table) {
+          invalidateReadCache(event.data.table);
           queryClient.invalidateQueries({ queryKey: [event.data.table] });
         } else {
           invalidateAllAppQueries(queryClient);

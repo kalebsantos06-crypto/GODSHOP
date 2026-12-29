@@ -185,13 +185,51 @@ export function getInstallmentDate(sale: any, index: number): Date {
   }
 }
 
+function extractCustomPaymentAmount(val: any): number {
+  if (val && typeof val === 'object') {
+    if (val.paid === false) return 0;
+    return Number(val.amount) || 0;
+  }
+  return Number(val) || 0;
+}
+
+function parsePaymentsMap(raw: any): { [key: number]: number } {
+  const out: { [key: number]: number } = {};
+  if (!raw) return out;
+  let obj: any = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return out;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return out;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for (const [k, v] of Object.entries(obj)) {
+    const idx = Number(k);
+    if (!Number.isFinite(idx) || idx < 1) continue;
+    const amtCents = Math.max(0, toCents(extractCustomPaymentAmount(v)));
+    out[idx] = fromCents(amtCents);
+  }
+  return out;
+}
+
+function getEffectiveSnapshotsList(snapshotsList?: any[]): any[] {
+  if (Array.isArray(snapshotsList)) return snapshotsList;
+  if (typeof window === 'undefined') return [];
+  return getCachedLocalJson<any[]>('db_fallback_collection_snapshots', []);
+}
+
 /**
  * Generates the precise installment schedule, paid amounts, and pending amounts for a sale
  * operating exclusively with integer cents to avoid floating-point discrepancies.
  */
 export function getCalculatedInstallments(
   sale: any,
-  customPayments?: { [key: number]: number } | string
+  customPayments?: { [key: number]: number } | string,
+  snapshotsList?: any[]
 ): CalculatedInstallment[] {
   if (!sale) return [];
 
@@ -203,33 +241,71 @@ export function getCalculatedInstallments(
 
   let paymentsMap: { [key: number]: number } = {};
 
-  if (typeof customPayments === 'string') {
-    try {
-      paymentsMap = JSON.parse(customPayments);
-    } catch (e) {}
-  } else if (customPayments && typeof customPayments === 'object' && Object.keys(customPayments).length > 0) {
-    paymentsMap = customPayments;
+  if (customPayments !== undefined) {
+    paymentsMap = parsePaymentsMap(customPayments);
   } else {
-    // 1. Check sale.custom_payments on record
-    if (sale.custom_payments) {
-      try {
-        paymentsMap = typeof sale.custom_payments === 'string' ? JSON.parse(sale.custom_payments) : sale.custom_payments;
-      } catch (e) {}
+    // 1. Read sale.custom_payments on record
+    const recordMap = parsePaymentsMap(sale.custom_payments);
+    const hasRecordKeys = Object.keys(recordMap).length > 0;
+    const recordPaidCount = Object.values(recordMap).filter((v) => toCents(v) > 0).length;
+
+    // 2. Read cached localStorage inst_payments_${sale.id} if available
+    const cachedRaw =
+      typeof window !== 'undefined' && sale.id
+        ? getCachedLocalJson<any>(`inst_payments_${sale.id}`, null)
+        : null;
+    const cachedMap = parsePaymentsMap(cachedRaw);
+    const hasCachedKeys = Object.keys(cachedMap).length > 0;
+    const cachedPaidCount = Object.values(cachedMap).filter((v) => toCents(v) > 0).length;
+
+    const declaredPaidCount = Math.max(0, Math.round(Number(sale.installments_paid) || 0));
+
+    if (hasRecordKeys && (recordPaidCount > 0 || !hasCachedKeys || (cachedPaidCount === 0 && declaredPaidCount === 0))) {
+      paymentsMap = { ...recordMap };
+    } else if (hasCachedKeys && (cachedPaidCount > 0 || !hasRecordKeys)) {
+      paymentsMap = { ...cachedMap };
+    } else if (hasRecordKeys) {
+      paymentsMap = { ...recordMap };
     }
 
-    // 2. Check cached localStorage if in browser environment
-    if (Object.keys(paymentsMap).length === 0 && typeof window !== 'undefined' && sale.id) {
-      const cached = getCachedLocalJson<{ [key: number]: number } | null>(`inst_payments_${sale.id}`, null);
-      if (cached && typeof cached === 'object') {
-        paymentsMap = cached;
+    // 3. Reconcile confirmed payment snapshots (collection_snapshots with frozen_reason === 'payment_confirmed')
+    if (sale.id) {
+      const effectiveSnapshots = getEffectiveSnapshotsList(snapshotsList);
+      for (const snap of effectiveSnapshots) {
+        if (!snap || snap.sale_id !== sale.id) continue;
+        if (snap.frozen && snap.frozen_reason === 'payment_confirmed') {
+          const snapIdx = Math.round(Number(snap.installment_index) || 0);
+          if (snapIdx >= 1 && toCents(paymentsMap[snapIdx] || 0) <= 0) {
+            const fallbackCents =
+              baseDistributionCents[snapIdx - 1] ??
+              baseDistributionCents[baseDistributionCents.length - 1] ??
+              0;
+            const snapCents = Math.max(
+              toCents(snap.paid_amount),
+              toCents(snap.original_amount),
+              fallbackCents
+            );
+            if (snapCents > 0) {
+              paymentsMap[snapIdx] = fromCents(snapCents);
+            }
+          }
+        }
       }
     }
 
-    // 3. Fallback to sale.installments_paid count using balanced cent distribution
-    if (Object.keys(paymentsMap).length === 0) {
-      const paidCount = Math.max(0, Math.round(Number(sale.installments_paid) || 0));
-      for (let i = 1; i <= baseInstCount; i++) {
-        paymentsMap[i] = i <= paidCount ? fromCents(baseDistributionCents[i - 1]) : 0;
+    // 4. Backfill sequential slots if sale.installments_paid exceeds recorded positive payments
+    const currentPaidCount = Object.values(paymentsMap).filter((v) => toCents(v) > 0).length;
+    const targetPaidCount = Math.min(baseInstCount, declaredPaidCount);
+    if (targetPaidCount > currentPaidCount) {
+      let remainingToMark = targetPaidCount - currentPaidCount;
+      for (let i = 1; i <= baseInstCount && remainingToMark > 0; i++) {
+        if (toCents(paymentsMap[i] || 0) <= 0) {
+          const slotCents = baseDistributionCents[i - 1] ?? 0;
+          if (slotCents > 0) {
+            paymentsMap[i] = fromCents(slotCents);
+            remainingToMark--;
+          }
+        }
       }
     }
   }
@@ -254,7 +330,7 @@ export function getCalculatedInstallments(
   // Include any extra indices added beyond baseInstCount in customPayments / paymentsMap
   const extraKeys = Object.keys(paymentsMap)
     .map(Number)
-    .filter(k => !isNaN(k) && k > baseInstCount)
+    .filter((k) => !isNaN(k) && k > baseInstCount)
     .sort((a, b) => a - b);
 
   for (const k of extraKeys) {
@@ -269,9 +345,10 @@ export function getCalculatedInstallments(
   }
 
   const remainingCents = Math.max(0, totalCents - totalPaidCents);
+  const isSettledInFull = totalCents > 0 && remainingCents === 0 && paidIndices.length > 0;
 
   if (remainingCents > 0 && unpaidIndices.length === 0) {
-    const maxIdx = Math.max(baseInstCount, ...Object.keys(paymentsMap).map(Number).filter(n => !isNaN(n)), 0);
+    const maxIdx = Math.max(baseInstCount, ...Object.keys(paymentsMap).map(Number).filter((n) => !isNaN(n)), 0);
     const extraIdx = maxIdx + 1;
     unpaidIndices.push(extraIdx);
     paidCentsMap[extraIdx] = 0;
@@ -291,7 +368,7 @@ export function getCalculatedInstallments(
     }
 
     for (const idx of allIndices) {
-      const isPaid = paidIndices.includes(idx);
+      const isPaid = paidIndices.includes(idx) || isSettledInFull;
       const paidVal = fromCents(paidCentsMap[idx] || 0);
       const expectedVal = fromCents(expectedCentsMap[idx] || 0);
 
@@ -424,6 +501,108 @@ export function getSaleClient(sale: any, clientsList: any[] = []) {
   return null;
 }
 
+export interface ClientLookupIndexes {
+  byId: Map<string, any>;
+  byName: Map<string, any>;
+  byCpf: Map<string, any>;
+  byPhone: Map<string, any>;
+}
+
+export function buildClientLookupIndexes(clientsList: any[] = []): ClientLookupIndexes {
+  const byId = new Map<string, any>();
+  const byName = new Map<string, any>();
+  const byCpf = new Map<string, any>();
+  const byPhone = new Map<string, any>();
+
+  for (const c of clientsList || []) {
+    if (!c) continue;
+    if (c.id && !byId.has(c.id)) byId.set(c.id, c);
+    if (c.name) {
+      const normName = String(c.name).trim().toLowerCase();
+      if (normName && !byName.has(normName)) byName.set(normName, c);
+    }
+    if (c.cpf) {
+      const normCpf = String(c.cpf).replace(/\D/g, '');
+      if (normCpf && !byCpf.has(normCpf)) byCpf.set(normCpf, c);
+    }
+    if (c.phone) {
+      const normPhone = String(c.phone).replace(/\D/g, '');
+      if (normPhone && !byPhone.has(normPhone)) byPhone.set(normPhone, c);
+    }
+  }
+
+  return { byId, byName, byCpf, byPhone };
+}
+
+/**
+ * Checks whether a sale's client was deleted (either recorded in local/synced
+ * deleted client IDs or absent from the loaded active clients list).
+ * Keeps historical sale rows intact while hiding them from notifications & collections.
+ */
+export function isSaleClientDeleted(
+  sale: any,
+  clientsList: any[] = [],
+  precomputedIndexes?: ClientLookupIndexes
+): boolean {
+  if (!sale) return false;
+
+  const deletedIds = getCachedLocalJson<string[]>('db_deleted_clients', []);
+  const deletedSet = deletedIds.length > 0 ? new Set(deletedIds) : null;
+  const saleClientId = String(sale.client_id || sale.client?.id || '').trim();
+
+  if (saleClientId && deletedSet?.has(saleClientId)) {
+    return true;
+  }
+
+  const indexes = precomputedIndexes || buildClientLookupIndexes(clientsList);
+  const hasActiveClients = Array.isArray(clientsList) && clientsList.length > 0;
+
+  if (saleClientId && hasActiveClients) {
+    if (indexes.byId.has(saleClientId)) return false;
+
+    const saleCpf = String(sale.client_cpf || sale.client?.cpf || sale.cpf || '').replace(/\D/g, '');
+    if (saleCpf && indexes.byCpf.has(saleCpf)) return false;
+
+    const salePhone = String(sale.client_phone || sale.client?.phone || sale.phone || '').replace(/\D/g, '');
+    if (salePhone && indexes.byPhone.has(salePhone)) return false;
+
+    return true;
+  }
+
+  if (!saleClientId) {
+    const deletedMeta = getCachedLocalJson<Array<{ id?: string; name?: string; cpf?: string; phone?: string }>>(
+      'db_deleted_clients_meta',
+      []
+    );
+    if (deletedMeta.length > 0) {
+      const saleCpf = String(sale.client_cpf || sale.client?.cpf || sale.cpf || '').replace(/\D/g, '');
+      const salePhone = String(sale.client_phone || sale.client?.phone || sale.phone || '').replace(/\D/g, '');
+      const saleName = String(sale.client_name || sale.client?.name || '').trim().toLowerCase();
+
+      const matchedActive =
+        (saleCpf && indexes.byCpf.has(saleCpf)) ||
+        (salePhone && indexes.byPhone.has(salePhone)) ||
+        (saleName && indexes.byName.has(saleName));
+
+      if (!matchedActive) {
+        const matchedDeleted = deletedMeta.some((d) => {
+          const dCpf = String(d?.cpf || '').replace(/\D/g, '');
+          const dPhone = String(d?.phone || '').replace(/\D/g, '');
+          const dName = String(d?.name || '').trim().toLowerCase();
+          return (
+            (saleCpf && dCpf && saleCpf === dCpf) ||
+            (salePhone && dPhone && salePhone === dPhone) ||
+            (saleName && dName && saleName === dName)
+          );
+        });
+        if (matchedDeleted) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 /**
  * Compiles real-time installment notifications across all sales using O(1) Map joins.
  */
@@ -431,7 +610,8 @@ export function getSaleNotifications(
   salesList: any[],
   clientsList: any[] = [],
   iphonesList: any[] = [],
-  consolesList: any[] = []
+  consolesList: any[] = [],
+  snapshotsList?: any[]
 ): NotificationItem[] {
   const notifications: NotificationItem[] = [];
   if (!salesList || salesList.length === 0) return notifications;
@@ -439,26 +619,8 @@ export function getSaleNotifications(
   const today = startOfDay(new Date());
 
   // Pre-build O(1) lookup indexes once instead of O(N*M) linear scans per sale
-  const clientsById = new Map<string, any>();
-  const clientsByName = new Map<string, any>();
-  const clientsByCpf = new Map<string, any>();
-  const clientsByPhone = new Map<string, any>();
-  for (const c of clientsList || []) {
-    if (!c) continue;
-    if (c.id && !clientsById.has(c.id)) clientsById.set(c.id, c);
-    if (c.name) {
-      const normName = String(c.name).trim().toLowerCase();
-      if (normName && !clientsByName.has(normName)) clientsByName.set(normName, c);
-    }
-    if (c.cpf) {
-      const normCpf = String(c.cpf).replace(/\D/g, '');
-      if (normCpf && !clientsByCpf.has(normCpf)) clientsByCpf.set(normCpf, c);
-    }
-    if (c.phone) {
-      const normPhone = String(c.phone).replace(/\D/g, '');
-      if (normPhone && !clientsByPhone.has(normPhone)) clientsByPhone.set(normPhone, c);
-    }
-  }
+  const clientIndexes = buildClientLookupIndexes(clientsList);
+  const { byId: clientsById, byName: clientsByName, byCpf: clientsByCpf, byPhone: clientsByPhone } = clientIndexes;
 
   const iphonesById = new Map<string, any>();
   for (const ip of iphonesList || []) {
@@ -518,9 +680,15 @@ export function getSaleNotifications(
   };
 
   for (const sale of salesList) {
-    if (!sale.installments || Number(sale.installments) <= 1) continue;
+    if (!sale || !sale.installments || Number(sale.installments) <= 1) continue;
+    if (isSaleClientDeleted(sale, clientsList, clientIndexes)) continue;
 
-    const calculatedList = getCalculatedInstallments(sale);
+    const calculatedList = getCalculatedInstallments(sale, undefined, snapshotsList);
+    const totalPendingCents = calculatedList
+      .filter((inst) => inst.status === 'pending')
+      .reduce((acc, inst) => acc + Math.max(0, toCents(inst.expectedAmount)), 0);
+    if (totalPendingCents <= 0) continue;
+
     const client = resolveIndexedSaleClient(sale);
     const iphone = sale.iphone_id ? iphonesById.get(sale.iphone_id) : undefined;
     const consoleObj = sale.console_id ? consolesById.get(sale.console_id) : undefined;
@@ -529,7 +697,7 @@ export function getSaleNotifications(
     const itemName = iphone ? `${iphone.model} ${iphone.storage}` : (consoleObj ? `${categoryName} ${consoleObj.model}` : 'Aparelho');
 
     for (const inst of calculatedList) {
-      if (inst.status === 'pending') {
+      if (inst.status === 'pending' && toCents(inst.expectedAmount) > 0) {
         const dueDay = startOfDay(inst.dueDate);
         const daysDiff = differenceInDays(dueDay, today);
 
@@ -556,53 +724,23 @@ export function getSaleNotifications(
   return notifications.sort((a, b) => a.daysDiff - b.daysDiff);
 }
 
-function extractCustomPaymentAmount(val: any): number {
-  if (val && typeof val === 'object') {
-    if (val.paid === false) return 0;
-    return Number(val.amount) || 0;
-  }
-  return Number(val) || 0;
-}
-
 /**
  * Returns total received gross amount in integer cents for a single sale,
- * respecting down_payment, custom_payments, localStorage fallback, and installments_paid.
+ * respecting down_payment, custom_payments, localStorage fallback, snapshots, and installments_paid.
  */
-export function getSaleReceivedCents(sale: any): number {
+export function getSaleReceivedCents(sale: any, snapshotsList?: any[]): number {
   if (!sale) return 0;
   const sellPriceCents = Math.max(0, toCents(Number(sale.sell_price) || 0));
   const downPaymentCents = Math.max(0, toCents(Number(sale.down_payment) || 0));
-  const financedCents = Math.max(0, sellPriceCents - downPaymentCents);
   const totalInstallments = Math.max(1, Math.round(Number(sale.installments) || 1));
 
   if (totalInstallments > 1) {
-    let customPayments: Record<string, any> | null = null;
-    if (sale.custom_payments) {
-      try {
-        customPayments = typeof sale.custom_payments === 'string'
-          ? JSON.parse(sale.custom_payments)
-          : sale.custom_payments;
-      } catch (e) {}
-    }
-    if ((!customPayments || Object.keys(customPayments).length === 0) && typeof window !== 'undefined' && sale.id) {
-      const cachedPayments = getCachedLocalJson<Record<string, any> | null>(`inst_payments_${sale.id}`, null);
-      if (cachedPayments && typeof cachedPayments === 'object') {
-        customPayments = cachedPayments;
-      }
-    }
-
-    if (customPayments && typeof customPayments === 'object' && Object.keys(customPayments).length > 0) {
-      const paidCustomCents = Object.values(customPayments).reduce<number>(
-        (acc, val) => acc + Math.max(0, toCents(extractCustomPaymentAmount(val))),
-        0
-      );
-      return downPaymentCents + paidCustomCents;
-    }
-
-    const installmentsPaid = Math.max(0, Math.min(totalInstallments, Math.round(Number(sale.installments_paid) || 0)));
-    const distCents = distributeCents(financedCents, totalInstallments);
-    const paidCents = distCents.slice(0, installmentsPaid).reduce((acc, c) => acc + c, 0);
-    return downPaymentCents + paidCents;
+    const calculatedList = getCalculatedInstallments(sale, undefined, snapshotsList);
+    const paidInstallmentsCents = calculatedList.reduce(
+      (acc, inst) => acc + Math.max(0, toCents(inst.paidAmount)),
+      0
+    );
+    return downPaymentCents + paidInstallmentsCents;
   }
 
   return sellPriceCents;
@@ -623,10 +761,12 @@ export interface ReceivablesSummary {
  */
 export function calculateReceivablesSummary(
   sales: any[],
-  getSaleProfit: (sale: any) => number
+  getSaleProfit: (sale: any) => number,
+  snapshotsList?: any[]
 ): ReceivablesSummary {
   let revenueCents = 0;
   let receivedCents = 0;
+  let remainingBalanceCents = 0;
   let profitCents = 0;
   let pendingProfitCents = 0;
 
@@ -634,12 +774,13 @@ export function calculateReceivablesSummary(
     if (!sale) continue;
     const sellPriceCents = Math.max(0, toCents(Number(sale.sell_price) || 0));
     const saleProfitCents = toCents(Number(getSaleProfit(sale)) || 0);
-    const saleReceivedCents = getSaleReceivedCents(sale);
+    const saleReceivedCents = getSaleReceivedCents(sale, snapshotsList);
     const remainingGrossCents = Math.max(0, sellPriceCents - saleReceivedCents);
     const isInstallmentSale = Math.round(Number(sale.installments) || 1) > 1;
 
     revenueCents += sellPriceCents;
     receivedCents += saleReceivedCents;
+    remainingBalanceCents += remainingGrossCents;
     profitCents += saleProfitCents;
 
     if (isInstallmentSale && sellPriceCents > 0 && remainingGrossCents > 0) {
@@ -648,7 +789,6 @@ export function calculateReceivablesSummary(
     }
   }
 
-  const remainingBalanceCents = Math.max(0, revenueCents - receivedCents);
   const receivedProfitCents = profitCents - pendingProfitCents;
 
   return {

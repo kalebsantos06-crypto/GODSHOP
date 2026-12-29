@@ -549,4 +549,35 @@ export interface InstallmentChargeSnapshot {
   updated_at: string;
 }
 
+export interface AnnualCashClosingRecord {
+  id: string;
+  year: number;
+  label: string;
+  periodStart?: string;
+  periodEnd: string;
+  closedAt: string;
+  closedBy: string;
+  notes?: string;
+  salesCount: number;
+  grossRevenue: number;
+  totalReceived: number;
+  totalProfit: number;
+  receivedProfit: number;
+  carriedOverPendingGross: number;
+  carriedOverPendingProfit: number;
+  carriedOverPendingCount: number;
+  signedSalesCount: number;
+  pendingSignatureCount: number;
+  stockCountAtClose: number;
+  stockCostAtClose: number;
+  saleIdsSnapshot: string[];
+  reopened?: boolean;
+  reopenedAt?: string;
+  reopenedBy?: string;
+  updatedAt: string;
+}
 
+export interface AnnualClosingsState {
+  records: AnnualCashClosingRecord[];
+  updatedAt: string;
+}

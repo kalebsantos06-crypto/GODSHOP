@@ -165,6 +165,7 @@ interface NotificationPayload {
   title: string;
   body: string;
   channelId?: string;
+  extra?: Record<string, any> | null;
 }
 
 export async function showNotification(payload: NotificationPayload) {
@@ -188,7 +189,7 @@ export async function showNotification(payload: NotificationPayload) {
             schedule: { at: new Date(Date.now() + 300), allowWhileIdle: true },
             sound: config.soundEnabled ? 'default' : undefined,
             actionTypeId: '',
-            extra: null,
+            extra: payload.extra || null,
           },
         ],
       });
@@ -203,7 +204,8 @@ export async function showNotification(payload: NotificationPayload) {
           await reg.showNotification(payload.title, {
             body: payload.body,
             icon: '/logo.png',
-            tag: String(safeId),
+            tag: payload.extra?.billingKey ? `godshop-billing-${payload.extra.billingKey}` : String(safeId),
+            data: payload.extra || undefined,
             requireInteraction: true,
           });
           return;
@@ -213,7 +215,7 @@ export async function showNotification(payload: NotificationPayload) {
       new Notification(payload.title, {
         body: payload.body,
         icon: '/logo.png',
-        tag: String(safeId),
+        tag: payload.extra?.billingKey ? `godshop-billing-${payload.extra.billingKey}` : String(safeId),
         requireInteraction: true,
       });
     } catch (error) {

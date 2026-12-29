@@ -48,13 +48,13 @@
       });
     </script>
     <title>GODSHOP</title>
-    <script type="module" crossorigin src="./assets/index-D-R60sKQ.js"></script>
-    <link rel="modulepreload" crossorigin href="./assets/vendor-react-BudG_-9a.js">
+    <script type="module" crossorigin src="./assets/index-CxDn9KaF.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/vendor-react-BotKsXmW.js">
     <link rel="modulepreload" crossorigin href="./assets/vendor-capacitor-7iocN9S4.js">
-    <link rel="modulepreload" crossorigin href="./assets/vendor-query-vSc7vmGh.js">
+    <link rel="modulepreload" crossorigin href="./assets/vendor-query-CWgA_1iY.js">
     <link rel="modulepreload" crossorigin href="./assets/vendor-dates-Bwglj5Ip.js">
-    <link rel="modulepreload" crossorigin href="./assets/vendor-icons-C2lY04Gt.js">
-    <link rel="stylesheet" crossorigin href="./assets/index-TNxVgh2j.css">
+    <link rel="modulepreload" crossorigin href="./assets/vendor-icons-6J4wnFSW.js">
+    <link rel="stylesheet" crossorigin href="./assets/index-BxPyThmp.css">
   </head>
   <body style="margin:0;background-color:#0f172a;color:#f8fafc;">
     <div id="root">
@@ -99,26 +99,27 @@
         }
 
         var bootRetryAttempts = 0;
-        var maxBootRetries = 3;
+        var maxBootRetries = 5;
+        var retryPending = false;
 
-        window.__handleMainScriptError = function() {
-          if (window.__GODSHOP_BOOTED__) return;
+        window.__handleMainScriptError = function(sourceUrl) {
+          if (window.__GODSHOP_BOOTED__ || retryPending) return;
           if (bootRetryAttempts < maxBootRetries) {
+            retryPending = true;
             bootRetryAttempts++;
             var statusEl = document.getElementById('boot-splash-status');
             if (statusEl) {
               statusEl.textContent = 'Conectando ao sistema executivo (tentativa ' + (bootRetryAttempts + 1) + '/' + (maxBootRetries + 1) + ')...';
             }
+            var delayMs = bootRetryAttempts * 1500;
             setTimeout(function() {
+              retryPending = false;
               if (window.__GODSHOP_BOOTED__) return;
               var retryScript = document.createElement('script');
               retryScript.type = 'module';
               retryScript.src = '/src/main.tsx?boot_retry=' + bootRetryAttempts + '&t=' + Date.now();
-              retryScript.onerror = function() {
-                window.__handleMainScriptError();
-              };
               document.body.appendChild(retryScript);
-            }, bootRetryAttempts * 1200);
+            }, delayMs);
           } else {
             showBootFallback('conexão com o servidor');
           }
@@ -129,11 +130,16 @@
           var target = e && e.target;
           if (!target || target.tagName !== 'SCRIPT') return;
           var src = target.src ? String(target.src) : '';
-          if (src && (src.includes('main.tsx') || src.includes('/@vite/client') || src.includes('/src/'))) {
-            console.warn('[GODSHOP Boot] Script load error caught:', src);
-            if (typeof window.__handleMainScriptError === 'function') {
-              window.__handleMainScriptError();
-            }
+          if (src && (src.includes('main.tsx') || src.includes('/src/'))) {
+            console.warn('[GODSHOP Boot] Falha temporária ao carregar módulo principal:', src);
+            window.__handleMainScriptError(src);
+          } else if (src && src.includes('/@vite/client')) {
+            // If /@vite/client failed transiently during server warmup, verify after short delay whether main app booted
+            setTimeout(function() {
+              if (!window.__GODSHOP_BOOTED__ && typeof window.__handleMainScriptError === 'function') {
+                window.__handleMainScriptError(src);
+              }
+            }, 1200);
           }
         }, true);
 
@@ -141,7 +147,7 @@
           if (!window.__GODSHOP_BOOTED__) {
             showBootFallback('tempo limite de inicialização');
           }
-        }, 25000);
+        }, 35000);
       })();
     </script>
   </body>

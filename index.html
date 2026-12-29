@@ -92,29 +92,68 @@
         }
 
         var bootRetryAttempts = 0;
-        var maxBootRetries = 3;
+        var maxBootRetries = 4;
+        var retryPending = false;
+        var BOOT_RELOAD_KEY = 'godshop_boot_reload_state';
+
+        function canAutoReload() {
+          try {
+            var raw = sessionStorage.getItem(BOOT_RELOAD_KEY);
+            var now = Date.now();
+            var state = raw ? JSON.parse(raw) : { count: 0, ts: now };
+            if (!state || typeof state.ts !== 'number' || now - state.ts > 30000) {
+              state = { count: 0, ts: now };
+            }
+            if (state.count < 2) {
+              state.count += 1;
+              state.ts = now;
+              sessionStorage.setItem(BOOT_RELOAD_KEY, JSON.stringify(state));
+              return true;
+            }
+          } catch (e) {}
+          return false;
+        }
+
+        function probeAndRecover(attemptDelay) {
+          if (window.__GODSHOP_BOOTED__ || retryPending) return;
+          if (bootRetryAttempts >= maxBootRetries) {
+            console.warn('[GODSHOP Boot] Não foi possível carregar os módulos após várias tentativas.');
+            showBootFallback('conexão com o servidor');
+            return;
+          }
+          retryPending = true;
+          bootRetryAttempts++;
+          var statusEl = document.getElementById('boot-splash-status');
+          if (statusEl) {
+            statusEl.textContent = 'Conectando ao sistema executivo (' + bootRetryAttempts + '/' + maxBootRetries + ')...';
+          }
+          setTimeout(function() {
+            retryPending = false;
+            if (window.__GODSHOP_BOOTED__) return;
+            fetch('/src/main.tsx?boot_probe=' + Date.now(), { cache: 'no-store' })
+              .then(function(res) {
+                if (window.__GODSHOP_BOOTED__) return;
+                if (res.ok && canAutoReload()) {
+                  window.location.reload();
+                  return;
+                }
+                if (res.ok) {
+                  var retryScript = document.createElement('script');
+                  retryScript.type = 'module';
+                  retryScript.src = '/src/main.tsx?boot_retry=' + bootRetryAttempts + '&t=' + Date.now();
+                  document.body.appendChild(retryScript);
+                } else {
+                  probeAndRecover(bootRetryAttempts * 1500);
+                }
+              })
+              .catch(function() {
+                probeAndRecover(bootRetryAttempts * 1500);
+              });
+          }, attemptDelay);
+        }
 
         window.__handleMainScriptError = function() {
-          if (window.__GODSHOP_BOOTED__) return;
-          if (bootRetryAttempts < maxBootRetries) {
-            bootRetryAttempts++;
-            var statusEl = document.getElementById('boot-splash-status');
-            if (statusEl) {
-              statusEl.textContent = 'Conectando ao sistema executivo (tentativa ' + (bootRetryAttempts + 1) + '/' + (maxBootRetries + 1) + ')...';
-            }
-            setTimeout(function() {
-              if (window.__GODSHOP_BOOTED__) return;
-              var retryScript = document.createElement('script');
-              retryScript.type = 'module';
-              retryScript.src = '/src/main.tsx?boot_retry=' + bootRetryAttempts + '&t=' + Date.now();
-              retryScript.onerror = function() {
-                window.__handleMainScriptError();
-              };
-              document.body.appendChild(retryScript);
-            }, bootRetryAttempts * 1200);
-          } else {
-            showBootFallback('conexão com o servidor');
-          }
+          probeAndRecover(Math.max(1000, (bootRetryAttempts + 1) * 1200));
         };
 
         window.addEventListener('error', function(e) {
@@ -122,11 +161,9 @@
           var target = e && e.target;
           if (!target || target.tagName !== 'SCRIPT') return;
           var src = target.src ? String(target.src) : '';
-          if (src && (src.includes('main.tsx') || src.includes('/@vite/client') || src.includes('/src/'))) {
-            console.warn('[GODSHOP Boot] Script load error caught:', src);
-            if (typeof window.__handleMainScriptError === 'function') {
-              window.__handleMainScriptError();
-            }
+          if (src && (src.includes('main.tsx') || src.includes('/src/') || src.includes('/@vite/client'))) {
+            if (e.preventDefault) e.preventDefault();
+            window.__handleMainScriptError();
           }
         }, true);
 
@@ -134,9 +171,9 @@
           if (!window.__GODSHOP_BOOTED__) {
             showBootFallback('tempo limite de inicialização');
           }
-        }, 25000);
+        }, 35000);
       })();
     </script>
-    <script id="godshop-entry-point" type="module" src="/src/main.tsx" onerror="window.__handleMainScriptError && window.__handleMainScriptError()"></script>
+    <script id="godshop-entry-point" type="module" src="/src/main.tsx"></script>
   </body>
 </html>

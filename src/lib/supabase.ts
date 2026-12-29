@@ -173,14 +173,16 @@ function getApiBases(): string[] {
   const bases = [primary];
   if (typeof window !== 'undefined') {
     try {
-      const origin = window.location.origin || '';
-      const customServer = localStorage.getItem('custom_cloud_server_url');
-      if (!customServer && !primary.includes('godshop.pages.dev') && origin.startsWith('http')) {
-        bases.push(PRODUCTION_CLOUD_URL);
+      const origin = (window.location.origin || '').replace(/\/$/, '');
+      if (origin && origin.startsWith('http') && !bases.includes(origin)) {
+        bases.push(origin);
       }
     } catch {}
   }
-  return Array.from(new Set(bases));
+  if (!bases.includes(PRODUCTION_CLOUD_URL)) {
+    bases.push(PRODUCTION_CLOUD_URL);
+  }
+  return Array.from(new Set(bases.filter(Boolean)));
 }
 
 function buildAuthUrl(path: string): string {
@@ -426,25 +428,73 @@ class D1TableQueryBuilder implements PromiseLike<{ data: any; error: any; count?
       if (this.op === 'select') {
         let rows: any[] = [];
         let loadedFromApi = false;
-        for (const base of bases) {
-          try {
-            const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            const timer = ctrl ? setTimeout(() => ctrl.abort(), 7000) : null;
-            const res = await fetch(`${base}/api/cloud-db/${encodeURIComponent(this.table)}`, {
-              ...(ctrl ? { signal: ctrl.signal } : {}),
-            }).finally(() => {
-              if (timer) clearTimeout(timer);
-            });
-            const ct = res.headers.get('content-type') || '';
-            if (res.ok && ct.includes('application/json')) {
-              const json = await res.json();
-              if (Array.isArray(json?.data)) {
-                rows = json.data;
-                loadedFromApi = true;
-                break;
+        if ((this.table === 'public_sales' || this.table === 'public_clients') && bases.length > 1) {
+          const mergedById = new Map<string, any>();
+          await Promise.all(
+            bases.map(async (base) => {
+              try {
+                const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const timer = ctrl ? setTimeout(() => ctrl.abort(), 7000) : null;
+                const res = await fetch(`${base}/api/cloud-db/${encodeURIComponent(this.table)}`, {
+                  cache: 'no-store',
+                  ...(ctrl ? { signal: ctrl.signal } : {}),
+                }).finally(() => {
+                  if (timer) clearTimeout(timer);
+                });
+                const ct = res.headers.get('content-type') || '';
+                if (res.ok && ct.includes('application/json')) {
+                  const json = await res.json();
+                  if (Array.isArray(json?.data)) {
+                    loadedFromApi = true;
+                    for (const row of json.data) {
+                      if (!row?.id) continue;
+                      const prev = mergedById.get(row.id);
+                      if (!prev) {
+                        mergedById.set(row.id, row);
+                      } else {
+                        const rowHasSig = Boolean(row.signature_data || row.signed_at || row.sale_data?.signature_data || row.sale_data?.signatureInfo?.signature_data);
+                        const prevHasSig = Boolean(prev.signature_data || prev.signed_at || prev.sale_data?.signature_data || prev.sale_data?.signatureInfo?.signature_data);
+                        if (rowHasSig && !prevHasSig) {
+                          mergedById.set(row.id, { ...prev, ...row });
+                        } else if (!rowHasSig && prevHasSig) {
+                          mergedById.set(row.id, { ...row, ...prev });
+                        } else {
+                          const rowTime = new Date(row.updated_at || row.created_at || 0).getTime() || 0;
+                          const prevTime = new Date(prev.updated_at || prev.created_at || 0).getTime() || 0;
+                          mergedById.set(row.id, rowTime >= prevTime ? { ...prev, ...row } : { ...row, ...prev });
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch {}
+            })
+          );
+          if (loadedFromApi) {
+            rows = Array.from(mergedById.values());
+          }
+        } else {
+          for (const base of bases) {
+            try {
+              const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+              const timer = ctrl ? setTimeout(() => ctrl.abort(), 7000) : null;
+              const res = await fetch(`${base}/api/cloud-db/${encodeURIComponent(this.table)}`, {
+                cache: 'no-store',
+                ...(ctrl ? { signal: ctrl.signal } : {}),
+              }).finally(() => {
+                if (timer) clearTimeout(timer);
+              });
+              const ct = res.headers.get('content-type') || '';
+              if (res.ok && ct.includes('application/json')) {
+                const json = await res.json();
+                if (Array.isArray(json?.data)) {
+                  rows = json.data;
+                  loadedFromApi = true;
+                  break;
+                }
               }
-            }
-          } catch {}
+            } catch {}
+          }
         }
 
         if (!loadedFromApi) {

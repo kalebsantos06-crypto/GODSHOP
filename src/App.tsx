@@ -11,6 +11,10 @@ import { useAuth, AuthProvider } from './types/AuthContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import ErrorBoundary from './components/ErrorBoundary';
 import Layout from './components/Layout';
+import { db } from './services/db';
+import { initRealtimeSync } from './services/realtime';
+import { replaySyncQueue, getPendingQueueLength, initSyncQueueAutoReplay } from './services/syncQueue';
+import { backgroundService } from './services/backgroundService';
 
 const CHUNK_RELOAD_STORAGE_KEY = 'godshop_chunk_reload_at';
 
@@ -208,9 +212,8 @@ function AppContent() {
     if (!isAuthenticated) return;
     let cleanup: (() => void) | null = null;
     let active = true;
-    const timer = setTimeout(async () => {
+    const timer = setTimeout(() => {
       try {
-        const { initRealtimeSync } = await import('./services/realtime');
         if (active) {
           cleanup = initRealtimeSync(queryClient);
         }
@@ -253,11 +256,6 @@ function AppContent() {
 
       isSyncing = true;
       try {
-        const [{ db }, { replaySyncQueue, getPendingQueueLength }] = await Promise.all([
-          import('./services/db'),
-          import('./services/syncQueue'),
-        ]);
-
         if (getPendingQueueLength() > 0) {
           await replaySyncQueue(true).catch(() => {});
         }
@@ -298,15 +296,9 @@ function AppContent() {
     };
 
     // Defer background services & offline sync queue so UI chunks complete loading first
-    const bgInitTimer = setTimeout(async () => {
+    const bgInitTimer = setTimeout(() => {
       if (!isSubscribed) return;
       try {
-        const [{ backgroundService }, { initSyncQueueAutoReplay }] = await Promise.all([
-          import('./services/backgroundService'),
-          import('./services/syncQueue'),
-        ]);
-        if (!isSubscribed) return;
-
         backgroundService.init();
         unbindQueueReplay = initSyncQueueAutoReplay();
         unregisterBgSync = backgroundService.registerSyncTask(() => performSync(false));

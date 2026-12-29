@@ -96,11 +96,11 @@ export const LocalBackupManager: React.FC<LocalBackupManagerProps> = ({
     }
   };
 
-  const handleShareOrExport = async (item: LocalBackupItem) => {
+  const handleShareOrExport = async (item: LocalBackupItem, mode: 'picker' | 'share_all' = 'picker') => {
     const itemKey = item.id || item.name;
-    setExportingKey(itemKey);
+    setExportingKey(`${itemKey}:${mode}`);
     try {
-      await localBackupStorage.exportOrShareBackup(item);
+      await localBackupStorage.exportOrShareBackup(item, mode);
     } catch (err) {
       console.error('Erro ao exportar backup:', err);
       toast.error('Não foi possível exportar o arquivo.');
@@ -361,7 +361,7 @@ export const LocalBackupManager: React.FC<LocalBackupManagerProps> = ({
                   </div>
 
                   {/* Ações individuais */}
-                  <div className="flex items-center gap-1.5 self-end md:self-center shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 self-end md:self-center shrink-0">
                     {/* Restaurar */}
                     <button
                       type="button"
@@ -373,16 +373,28 @@ export const LocalBackupManager: React.FC<LocalBackupManagerProps> = ({
                       <span>Restaurar</span>
                     </button>
 
-                    {/* Exportar / Compartilhar */}
+                    {/* Escolher Pasta / Salvar */}
                     <button
                       type="button"
-                      disabled={isItemExporting}
-                      title="Compartilhar ou exportar arquivo"
-                      onClick={() => handleShareOrExport(item)}
+                      disabled={Boolean(exportingKey)}
+                      title="Selecionar pasta para salvar o arquivo"
+                      onClick={() => handleShareOrExport(item, 'picker')}
+                      className="bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-500 border border-emerald-500/30 px-2.5 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Folder className="h-3.5 w-3.5" />
+                      <span>{exportingKey === `${itemKey}:picker` ? 'Abrindo...' : 'Salvar Pasta'}</span>
+                    </button>
+
+                    {/* Enviar para todos os apps */}
+                    <button
+                      type="button"
+                      disabled={Boolean(exportingKey)}
+                      title="Abrir lista completa de aplicativos para enviar ou salvar"
+                      onClick={() => handleShareOrExport(item, 'share_all')}
                       className="bg-muted hover:bg-muted/80 text-foreground border border-border px-2.5 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     >
                       <Share2 className="h-3.5 w-3.5 text-primary" />
-                      <span>{isItemExporting ? 'Exportando...' : 'Exportar'}</span>
+                      <span>{exportingKey === `${itemKey}:share_all` ? 'Abrindo...' : 'Apps'}</span>
                     </button>
 
                     {/* Excluir */}

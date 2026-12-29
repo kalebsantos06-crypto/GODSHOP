@@ -2,7 +2,8 @@ import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { getBaseUrl, copyToClipboard, shareContent } from '../utils/url';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { db } from '../services/db';
+import { db, getCloudTargetBases } from '../services/db';
+import { invalidateReadCache } from '../services/smartCache';
 import { supabase } from '../lib/supabase';
 import { formatBRL } from '../lib/formatCurrency';
 import { format, addMonths } from 'date-fns';
@@ -11,7 +12,7 @@ import { getInstallmentScheduleSummary, parseLocalDate, getSaleClient } from '..
 import { getConditionLabel, getWarrantyMonths } from '../lib/utils';
 import {
   Printer, ArrowLeft, Download, MessageCircle, Smartphone, Share2, Copy, Check,
-  ShieldCheck, PenTool, Lock, AlertTriangle, RefreshCw, CheckSquare, User,
+  ShieldCheck, PenTool, Lock, RefreshCw, CheckSquare, User,
   FileText, Sliders, History, CheckCircle2, X, Eye, Camera
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -255,8 +256,8 @@ export default function GuaranteeNote() {
   const [formalizationHistory, setFormalizationHistory] = useState<DocumentFormalizationRecord[]>([]);
   const [documentVersion, setDocumentVersion] = useState<number>(1);
   const [inspectingVersion, setInspectingVersion] = useState<DocumentFormalizationRecord | null>(null);
-  const [issuingNewVersion, setIssuingNewVersion] = useState(false);
   const hasInitializedPromissoryRef = useRef<string | null>(null);
+  const syncedSignatureBackRef = useRef<string | null>(null);
 
   useEffect(() => {
     const tabParam = searchParams.get('tab');
@@ -445,7 +446,12 @@ export default function GuaranteeNote() {
   ]);
 
   const activeSignaturePresent = Boolean(
-    signatureInfo?.signature_data || sale?.signature_data || client?.assinatura_base64
+    (signatureInfo?.signature_data && signatureInfo.signature_data !== '[truncated]') ||
+    signatureInfo?.signed_at ||
+    (sale?.signature_data && sale.signature_data !== '[truncated]') ||
+    sale?.signed_at ||
+    (formalizationSnapshot?.signatureData && formalizationSnapshot.signatureData !== '[truncated]') ||
+    formalizationSnapshot?.signedAt
   );
 
   const integrity = useMemo(() => {
@@ -465,11 +471,8 @@ export default function GuaranteeNote() {
 
   const displayBundle = useMemo(() => {
     if (!liveBundle) return null;
-    if (integrity?.status === 'formalized_valid' && formalizationSnapshot?.bundleSnapshot) {
-      return syncBundleWithSalePayments(formalizationSnapshot.bundleSnapshot, sale);
-    }
-    return liveBundle;
-  }, [liveBundle, integrity, formalizationSnapshot, sale]);
+    return syncBundleWithSalePayments(liveBundle, sale);
+  }, [liveBundle, sale]);
 
   useEffect(() => {
     import('jspdf');
@@ -513,6 +516,52 @@ export default function GuaranteeNote() {
     }
   };
 
+  const persistDiscoveredSignatureToSale = async (sigPayload: {
+    signature_data?: string;
+    signed_at?: string;
+    signed_ip?: string;
+    client_photo?: string;
+    client_photo_captured_at?: string;
+    witness1_name?: string;
+    witness1_cpf?: string;
+    witness1_signature?: string;
+    witness2_name?: string;
+    witness2_cpf?: string;
+    witness2_signature?: string;
+    document_version?: number;
+    formalization_snapshot?: DocumentFormalizationRecord;
+    formalization_history?: DocumentFormalizationRecord[];
+  }) => {
+    if (!id || (!sigPayload.signature_data && !sigPayload.signed_at)) return;
+    const saleHasSig = Boolean(
+      (sale?.signature_data && sale.signature_data !== '[truncated]') || sale?.signed_at
+    );
+    const missingSnapshotOnSale = Boolean(sigPayload.formalization_snapshot && !sale?.formalization_snapshot);
+    const sigKey = `${id}:${sigPayload.signed_at || sigPayload.signature_data?.slice(0, 32) || ''}:${sigPayload.document_version || 1}`;
+    if ((saleHasSig && !missingSnapshotOnSale) || syncedSignatureBackRef.current === sigKey) return;
+    syncedSignatureBackRef.current = sigKey;
+    try {
+      await db.sales.update(id, {
+        ...(sigPayload.signature_data ? { signature_data: sigPayload.signature_data } : {}),
+        ...(sigPayload.signed_at ? { signed_at: sigPayload.signed_at } : {}),
+        ...(sigPayload.signed_ip ? { signed_ip: sigPayload.signed_ip } : {}),
+        ...(sigPayload.client_photo ? { client_photo: sigPayload.client_photo } : {}),
+        ...(sigPayload.client_photo_captured_at ? { client_photo_captured_at: sigPayload.client_photo_captured_at } : {}),
+        ...(sigPayload.witness1_name !== undefined ? { witness1_name: sigPayload.witness1_name } : {}),
+        ...(sigPayload.witness1_cpf !== undefined ? { witness1_cpf: sigPayload.witness1_cpf } : {}),
+        ...(sigPayload.witness1_signature !== undefined ? { witness1_signature: sigPayload.witness1_signature } : {}),
+        ...(sigPayload.witness2_name !== undefined ? { witness2_name: sigPayload.witness2_name } : {}),
+        ...(sigPayload.witness2_cpf !== undefined ? { witness2_cpf: sigPayload.witness2_cpf } : {}),
+        ...(sigPayload.witness2_signature !== undefined ? { witness2_signature: sigPayload.witness2_signature } : {}),
+        ...(sigPayload.document_version !== undefined ? { document_version: sigPayload.document_version } : {}),
+        ...(sigPayload.formalization_snapshot !== undefined ? { formalization_snapshot: sigPayload.formalization_snapshot } : {}),
+        ...(sigPayload.formalization_history !== undefined ? { formalization_history: sigPayload.formalization_history } : {}),
+      });
+      invalidateReadCache('sales');
+      await queryClient.invalidateQueries({ queryKey: ['sales'] });
+    } catch {}
+  };
+
   const checkSignature = async () => {
     if (!id || id.startsWith('pair_')) return;
 
@@ -526,8 +575,22 @@ export default function GuaranteeNote() {
 
       if (!supaErr && supaData) {
         const sigInfo = supaData.sale_data?.signatureInfo || {};
-        const sigData = supaData.signature_data || sigInfo.signature_data || supaData.sale_data?.signature_data;
-        const signedAt = supaData.signed_at || sigInfo.signed_at || supaData.sale_data?.signed_at;
+        const remoteSnap = supaData.sale_data?.formalizationSnapshot || supaData.formalizationSnapshot;
+        const remoteHist = supaData.sale_data?.formalizationHistory || supaData.formalizationHistory;
+        const remoteVer = supaData.sale_data?.documentVersion || remoteSnap?.version;
+        const rawSigCandidate =
+          supaData.signature_data ||
+          sigInfo.signature_data ||
+          supaData.sale_data?.signature_data ||
+          supaData.sale_data?.sale?.signature_data ||
+          remoteSnap?.signatureData;
+        const sigData = rawSigCandidate && rawSigCandidate !== '[truncated]' ? rawSigCandidate : undefined;
+        const signedAt =
+          supaData.signed_at ||
+          sigInfo.signed_at ||
+          supaData.sale_data?.signed_at ||
+          supaData.sale_data?.sale?.signed_at ||
+          remoteSnap?.signedAt;
         const clientName = supaData.client_name || sigInfo.client_name || supaData.sale_data?.client_name || client?.name;
         const sigMeta = extractSignatureMetadata(sigData);
         const supaClientPhoto =
@@ -550,11 +613,11 @@ export default function GuaranteeNote() {
         if (supaData.checklist_verified_by) setChecklistVerifiedBy(supaData.checklist_verified_by);
         mergeRemoteFormalization(supaData);
 
-        if (sigData) {
-          setSignatureInfo({
+        if (sigData || signedAt) {
+          const resolvedInfo = {
             signature_data: sigData,
             signed_at: signedAt,
-            signed_ip: supaData.signed_ip || sigInfo.signed_ip,
+            signed_ip: supaData.signed_ip || sigInfo.signed_ip || remoteSnap?.signedIp,
             client_name: clientName,
             client_photo: supaClientPhoto,
             client_photo_captured_at: supaClientPhotoAt,
@@ -563,8 +626,13 @@ export default function GuaranteeNote() {
             witness1_signature: supaData.witness1_signature || sigInfo.witness1_signature,
             witness2_name: supaData.witness2_name || sigInfo.witness2_name,
             witness2_cpf: supaData.witness2_cpf || sigInfo.witness2_cpf,
-            witness2_signature: supaData.witness2_signature || sigInfo.witness2_signature
-          });
+            witness2_signature: supaData.witness2_signature || sigInfo.witness2_signature,
+            ...(remoteVer ? { document_version: Number(remoteVer) } : {}),
+            ...(remoteSnap ? { formalization_snapshot: remoteSnap } : {}),
+            ...(Array.isArray(remoteHist) && remoteHist.length > 0 ? { formalization_history: remoteHist } : {}),
+          };
+          setSignatureInfo(resolvedInfo);
+          void persistDiscoveredSignatureToSale(resolvedInfo);
           return;
         }
       }
@@ -573,13 +641,21 @@ export default function GuaranteeNote() {
     }
 
     // 2. Check local sale object prop
-    if (sale && (sale.signature_data || sale.signed_at)) {
-      const sigMeta = extractSignatureMetadata(sale.signature_data);
+    const saleSnapSig = sale?.formalization_snapshot?.signatureData && sale.formalization_snapshot.signatureData !== '[truncated]'
+      ? sale.formalization_snapshot.signatureData
+      : undefined;
+    const saleDirectSig = sale?.signature_data && sale.signature_data !== '[truncated]'
+      ? sale.signature_data
+      : undefined;
+    const effectiveSaleSig = saleDirectSig || saleSnapSig;
+    const effectiveSaleSignedAt = sale?.signed_at || sale?.formalization_snapshot?.signedAt;
+    if (sale && (effectiveSaleSig || effectiveSaleSignedAt)) {
+      const sigMeta = extractSignatureMetadata(effectiveSaleSig);
       setSignatureInfo({
-        signature_data: sale.signature_data,
-        signed_at: sale.signed_at,
-        signed_ip: sale.signed_ip,
-        client_name: sale.client_name || client?.name,
+        signature_data: effectiveSaleSig,
+        signed_at: effectiveSaleSignedAt,
+        signed_ip: sale.signed_ip || sale.formalization_snapshot?.signedIp,
+        client_name: sale.client_name || sale.formalization_snapshot?.signerName || client?.name,
         client_photo: sale.client_photo || sale.formalization_snapshot?.client_photo || client?.foto_cliente_url || sigMeta.clientPhoto,
         client_photo_captured_at:
           sale.client_photo_captured_at ||
@@ -596,59 +672,82 @@ export default function GuaranteeNote() {
       return;
     }
 
-    // 3. Try Express server API as fallback (for web dev environment)
-    try {
-      const res = await fetch(`/api/public-sales/${id}?t=${Date.now()}`, { cache: 'no-store' });
-      if (res.ok) {
-        const json = await res.json();
-        if (json) {
-          if (json.checklist) setChecklist(json.checklist);
-          if (json.delivery_observations) setDeliveryObservations(json.delivery_observations);
-          if (json.photos) setPhotos(json.photos);
-          if (json.checklist_verified_at) setChecklistVerifiedAt(json.checklist_verified_at);
-          if (json.checklist_verified_by) setChecklistVerifiedBy(json.checklist_verified_by);
-          mergeRemoteFormalization(json);
+    // 3. Try Express/D1 /api/public-sales/:id across all configured bases
+    const apiBases = Array.from(new Set(['', ...getCloudTargetBases()]));
+    for (const base of apiBases) {
+      try {
+        const url = base ? `${base}/api/public-sales/${id}?t=${Date.now()}` : `/api/public-sales/${id}?t=${Date.now()}`;
+        const res = await fetch(url, { cache: 'no-store' });
+        if (res.ok) {
+          const json = await res.json();
+          if (json) {
+            if (json.checklist) setChecklist(json.checklist);
+            if (json.delivery_observations) setDeliveryObservations(json.delivery_observations);
+            if (json.photos) setPhotos(json.photos);
+            if (json.checklist_verified_at) setChecklistVerifiedAt(json.checklist_verified_at);
+            if (json.checklist_verified_by) setChecklistVerifiedBy(json.checklist_verified_by);
+            mergeRemoteFormalization(json);
 
-          const sigData = json.signature_data || 
-            json.signatureInfo?.signature_data || 
-            json.sale?.signature_data || 
-            json.sale_data?.signature_data || 
-            json.sale_data?.signatureInfo?.signature_data;
+            const remoteSnap = json.formalizationSnapshot || json.sale_data?.formalizationSnapshot;
+            const remoteHist = json.formalizationHistory || json.sale_data?.formalizationHistory;
+            const remoteVer = json.documentVersion || json.sale_data?.documentVersion || remoteSnap?.version;
+            const rawSigData =
+              json.signature_data ||
+              json.signatureInfo?.signature_data ||
+              json.sale?.signature_data ||
+              json.sale_data?.signature_data ||
+              json.sale_data?.signatureInfo?.signature_data ||
+              remoteSnap?.signatureData;
+            const sigData = rawSigData && rawSigData !== '[truncated]' ? rawSigData : undefined;
+            const sigAt =
+              json.signed_at ||
+              json.signatureInfo?.signed_at ||
+              json.sale?.signed_at ||
+              json.sale_data?.signed_at ||
+              json.sale_data?.signatureInfo?.signed_at ||
+              remoteSnap?.signedAt;
 
-          if (sigData) {
-            const sigMeta = extractSignatureMetadata(sigData);
-            setSignatureInfo({
-              signature_data: sigData,
-              signed_at: json.signed_at || json.signatureInfo?.signed_at || json.sale?.signed_at,
-              signed_ip: json.signed_ip || json.signatureInfo?.signed_ip || json.sale?.signed_ip,
-              client_name: json.client_name || json.signatureInfo?.client_name || client?.name,
-              client_photo:
-                json.client_photo ||
-                json.signatureInfo?.client_photo ||
-                json.sale?.client_photo ||
-                json.sale_data?.client_photo ||
-                json.formalizationSnapshot?.client_photo ||
-                json.client?.foto_cliente_url ||
-                sigMeta.clientPhoto,
-              client_photo_captured_at:
-                json.client_photo_captured_at ||
-                json.signatureInfo?.client_photo_captured_at ||
-                json.sale?.client_photo_captured_at ||
-                json.sale_data?.client_photo_captured_at ||
-                json.formalizationSnapshot?.client_photo_captured_at ||
-                json.client?.foto_cliente_capturada_em ||
-                sigMeta.clientPhotoCapturedAt,
-              witness1_name: json.witness1_name || json.signatureInfo?.witness1_name,
-              witness1_cpf: json.witness1_cpf || json.signatureInfo?.witness1_cpf,
-              witness1_signature: json.witness1_signature || json.signatureInfo?.witness1_signature,
-              witness2_name: json.witness2_name || json.signatureInfo?.witness2_name,
-              witness2_cpf: json.witness2_cpf || json.signatureInfo?.witness2_cpf,
-              witness2_signature: json.witness2_signature || json.signatureInfo?.witness2_signature
-            });
+            if (sigData || sigAt) {
+              const sigMeta = extractSignatureMetadata(sigData);
+              const resolvedInfo = {
+                signature_data: sigData,
+                signed_at: sigAt,
+                signed_ip: json.signed_ip || json.signatureInfo?.signed_ip || json.sale?.signed_ip || remoteSnap?.signedIp,
+                client_name: json.client_name || json.signatureInfo?.client_name || remoteSnap?.signerName || client?.name,
+                client_photo:
+                  json.client_photo ||
+                  json.signatureInfo?.client_photo ||
+                  json.sale?.client_photo ||
+                  json.sale_data?.client_photo ||
+                  json.formalizationSnapshot?.client_photo ||
+                  json.client?.foto_cliente_url ||
+                  sigMeta.clientPhoto,
+                client_photo_captured_at:
+                  json.client_photo_captured_at ||
+                  json.signatureInfo?.client_photo_captured_at ||
+                  json.sale?.client_photo_captured_at ||
+                  json.sale_data?.client_photo_captured_at ||
+                  json.formalizationSnapshot?.client_photo_captured_at ||
+                  json.client?.foto_cliente_capturada_em ||
+                  sigMeta.clientPhotoCapturedAt,
+                witness1_name: json.witness1_name || json.signatureInfo?.witness1_name,
+                witness1_cpf: json.witness1_cpf || json.signatureInfo?.witness1_cpf,
+                witness1_signature: json.witness1_signature || json.signatureInfo?.witness1_signature,
+                witness2_name: json.witness2_name || json.signatureInfo?.witness2_name,
+                witness2_cpf: json.witness2_cpf || json.signatureInfo?.witness2_cpf,
+                witness2_signature: json.witness2_signature || json.signatureInfo?.witness2_signature,
+                ...(remoteVer ? { document_version: Number(remoteVer) } : {}),
+                ...(remoteSnap ? { formalization_snapshot: remoteSnap } : {}),
+                ...(Array.isArray(remoteHist) && remoteHist.length > 0 ? { formalization_history: remoteHist } : {}),
+              };
+              setSignatureInfo(resolvedInfo);
+              void persistDiscoveredSignatureToSale(resolvedInfo);
+              return;
+            }
           }
         }
-      }
-    } catch (e) {}
+      } catch (e) {}
+    }
   };
 
   useEffect(() => {
@@ -661,6 +760,10 @@ export default function GuaranteeNote() {
     const registerPublicContract = async () => {
       if (!sale || !client) return;
       const resolvedProd = iphone || consoleItem || productItem;
+      const hasKnownSig = Boolean(
+        (signatureInfo?.signature_data && signatureInfo.signature_data !== '[truncated]') ||
+        signatureInfo?.signed_at
+      );
       const payload = {
         id,
         sale: {
@@ -694,20 +797,26 @@ export default function GuaranteeNote() {
       try {
         await supabase.from('public_sales').upsert({
           id,
-          sale_data: { ...payload, signatureInfo },
-          client_name: signatureInfo?.client_name,
-          signature_data: signatureInfo?.signature_data,
-          signed_at: signatureInfo?.signed_at,
-          signed_ip: signatureInfo?.signed_ip
+          sale_data: hasKnownSig ? { ...payload, signatureInfo } : payload,
+          ...(hasKnownSig && signatureInfo?.client_name ? { client_name: signatureInfo.client_name } : {}),
+          ...(hasKnownSig && signatureInfo?.signature_data ? { signature_data: signatureInfo.signature_data } : {}),
+          ...(hasKnownSig && signatureInfo?.signed_at ? { signed_at: signatureInfo.signed_at } : {}),
+          ...(hasKnownSig && signatureInfo?.signed_ip ? { signed_ip: signatureInfo.signed_ip } : {}),
         });
       } catch (e) {}
-      try {
-        await fetch('/api/public-sales', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-      } catch (err) {}
+      const bases = Array.from(new Set(['', ...getCloudTargetBases()]));
+      await Promise.all(
+        bases.map(async (base) => {
+          try {
+            const url = base ? `${base}/api/public-sales` : '/api/public-sales';
+            await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+          } catch (err) {}
+        })
+      );
     };
     registerPublicContract();
   }, [
@@ -793,14 +902,27 @@ export default function GuaranteeNote() {
     }
 
     try {
+      const hasKnownSig = Boolean(
+        (signatureInfo?.signature_data && signatureInfo.signature_data !== '[truncated]') ||
+        signatureInfo?.signed_at
+      );
+      const baseSaleData = {
+        id,
+        sale,
+        client,
+        checklist: currentChecklist,
+        delivery_observations: currentObs,
+        photos: currentPhotos,
+        checklist_verified_at: verifiedAt,
+        checklist_verified_by: verifiedBy,
+        ...(hasKnownSig ? { signatureInfo } : {}),
+      };
       await supabase.from('public_sales').upsert({
         id,
-        sale_data: {
-          id, sale, client, checklist: currentChecklist, delivery_observations: currentObs, photos: currentPhotos,
-          checklist_verified_at: verifiedAt, checklist_verified_by: verifiedBy, signatureInfo
-        },
-        client_name: signatureInfo?.client_name,
-        signature_data: signatureInfo?.signature_data
+        sale_data: baseSaleData,
+        ...(hasKnownSig && signatureInfo?.client_name ? { client_name: signatureInfo.client_name } : {}),
+        ...(hasKnownSig && signatureInfo?.signature_data ? { signature_data: signatureInfo.signature_data } : {}),
+        ...(hasKnownSig && signatureInfo?.signed_at ? { signed_at: signatureInfo.signed_at } : {}),
       });
     } catch (err) {
       console.error(err);
@@ -1030,121 +1152,6 @@ export default function GuaranteeNote() {
     toast.success('Dados do credor / praça de pagamento salvos!');
   };
 
-  const handleIssueNewVersion = async () => {
-    if (!sale || !client) return;
-    setIssuingNewVersion(true);
-    const toastId = toast.loading('Arquivando versão anterior e liberando nova formalização...');
-    try {
-      const currentVer = Math.max(documentVersion, formalizationSnapshot?.version || 1);
-      const nextVersion = currentVer + 1;
-
-      const archiveList = [...formalizationHistory];
-      if (formalizationSnapshot) {
-        const idx = archiveList.findIndex(
-          (h) => h.formalizationId === formalizationSnapshot.formalizationId || h.version === formalizationSnapshot.version
-        );
-        const supersededRecord: DocumentFormalizationRecord = {
-          ...formalizationSnapshot,
-          status: 'superseded',
-        };
-        if (idx >= 0) archiveList[idx] = supersededRecord;
-        else archiveList.push(supersededRecord);
-      }
-
-      const nextCfg: PromissoryConfig = {
-        mode: promissoryMode,
-        includePaidInstallments,
-        singleDueDate: singleDueDate || undefined,
-        creditorOverride: resolvedCreditor,
-      };
-
-      const nextSnap = formalizationSnapshot
-        ? { ...formalizationSnapshot, status: 'superseded' as const }
-        : null;
-
-      saveStoredFormalizationState(sale.id, {
-        document_version: nextVersion,
-        formalization_snapshot: nextSnap || undefined,
-        formalization_history: archiveList,
-        promissory_config: nextCfg,
-      });
-      saveStoredPromissoryConfig(sale.id, nextCfg);
-
-      // Update sale record with new version & clear active signature (preserving v1 intact in formalization_history)
-      await db.sales.update(sale.id, {
-        document_version: nextVersion,
-        promissory_config: nextCfg,
-        formalization_snapshot: nextSnap,
-        formalization_history: archiveList,
-        signature_data: null,
-        signed_at: null,
-        signed_ip: null,
-        client_name: null,
-      });
-
-      const resolvedProd = iphone || consoleItem || productItem;
-      const resetPayload = {
-        id: sale.id,
-        sale: {
-          ...sale,
-          document_version: nextVersion,
-          promissory_config: nextCfg,
-          signature_data: null,
-          signed_at: null,
-          signed_ip: null,
-        },
-        client,
-        product: resolvedProd,
-        products: saleItems.length > 0 ? saleItems : (resolvedProd ? [resolvedProd] : []),
-        warrantyMonths,
-        warrantyStartDate: saleDate.toISOString(),
-        warrantyEndDate: endDate.toISOString(),
-        checklist,
-        delivery_observations: deliveryObservations,
-        photos,
-        checklist_verified_at: checklistVerifiedAt,
-        checklist_verified_by: checklistVerifiedBy,
-        promissoryConfig: nextCfg,
-        creditorConfig: resolvedCreditor,
-        documentVersion: nextVersion,
-        formalizationSnapshot: nextSnap,
-        formalizationHistory: archiveList,
-        resetActiveSignatureForNewVersion: true,
-      };
-
-      try {
-        await supabase.from('public_sales').upsert({
-          id: sale.id,
-          sale_data: { ...resetPayload, signatureInfo: null },
-          client_name: null,
-          signature_data: null,
-          signed_at: null,
-          signed_ip: null,
-        });
-      } catch (e) {}
-
-      try {
-        await fetch('/api/public-sales', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(resetPayload),
-        });
-      } catch (e) {}
-
-      setDocumentVersion(nextVersion);
-      setFormalizationSnapshot(nextSnap);
-      setFormalizationHistory(archiveList);
-      setSignatureInfo(null);
-      await queryClient.invalidateQueries({ queryKey: ['sales'] });
-
-      toast.success(`Versão v${nextVersion} emitida! Envie o link ao cliente para nova assinatura.`, { id: toastId });
-    } catch (err: any) {
-      toast.error(err?.message || 'Erro ao emitir nova versão.', { id: toastId });
-    } finally {
-      setIssuingNewVersion(false);
-    }
-  };
-
   const handleDownloadPromissoryPDF = async () => {
     if (!promissoryPrintRef.current || !displayBundle) return;
     const cleanName = (client?.name || 'Cliente').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 22);
@@ -1185,10 +1192,13 @@ export default function GuaranteeNote() {
 
   const signatureOrigin = getBaseUrl();
   const signatureLink = `${signatureOrigin}/#/assinar/${id}`;
-  const rawSignatureData = signatureInfo?.signature_data || sale?.signature_data || client?.assinatura_base64;
-  // Never show stale signature from superseded or modified terms unless valid/legacy
+  const rawSignatureData =
+    (signatureInfo?.signature_data && signatureInfo.signature_data !== '[truncated]' ? signatureInfo.signature_data : undefined) ||
+    (sale?.signature_data && sale.signature_data !== '[truncated]' ? sale.signature_data : undefined) ||
+    (formalizationSnapshot?.signatureData && formalizationSnapshot.signatureData !== '[truncated]' ? formalizationSnapshot.signatureData : undefined);
+  // Preserve existing customer signature unless a newer version is explicitly awaiting signature
   const currentSignatureData =
-    integrity.status === 'formalized_valid' || integrity.status === 'legacy_signed'
+    integrity.status !== 'unsigned'
       ? rawSignatureData
       : undefined;
   const sigMeta = extractSignatureMetadata(currentSignatureData || rawSignatureData);
@@ -1299,13 +1309,9 @@ export default function GuaranteeNote() {
               ? 'Status da Assinatura Única (Garantia + Promissória)'
               : 'Status da Assinatura do Cliente'}
           </h3>
-          {integrity.status === 'formalized_valid' || integrity.status === 'legacy_signed' ? (
+          {integrity.status !== 'unsigned' ? (
             <span className="bg-emerald-100 text-emerald-800 text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5">
               <Check className="h-3.5 w-3.5" /> {integrity.label}
-            </span>
-          ) : integrity.status === 'modified_after_signature' ? (
-            <span className="bg-red-100 text-red-800 text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5">
-              <AlertTriangle className="h-3.5 w-3.5" /> {integrity.label}
             </span>
           ) : (
             <span className="bg-amber-100 text-amber-800 text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5 animate-pulse">
@@ -1334,43 +1340,65 @@ export default function GuaranteeNote() {
             <Share2 className="h-4 w-4" /> Compartilhar Link
           </button>
           <button onClick={async () => { await checkSignature(); toast.success('Status atualizado!'); }} className="bg-slate-100 text-slate-700 text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer"><RefreshCw className="h-3.5 w-3.5" /> Atualizar Status</button>
+          {!activeSignaturePresent && client?.assinatura_base64 && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (!id || !sale) return;
+                const toastId = toast.loading('Vinculando assinatura do cadastro do cliente...');
+                try {
+                  const signedAt = client.updated_at || client.created_at || new Date().toISOString();
+                  const signedIp = client.security_ip || 'Cadastro do Cliente';
+                  const resolvedInfo = {
+                    signature_data: client.assinatura_base64,
+                    signed_at: signedAt,
+                    signed_ip: signedIp,
+                    client_name: client.name || sale.client_name || 'Cliente',
+                    client_photo: client.foto_cliente_url || sale.client_photo,
+                    client_photo_captured_at: client.foto_cliente_capturada_em || sale.client_photo_captured_at,
+                  };
+                  await db.sales.update(id, resolvedInfo);
+                  try {
+                    await supabase.from('public_sales').upsert({
+                      id,
+                      ...resolvedInfo,
+                      sale_data: {
+                        id,
+                        sale: { ...sale, ...resolvedInfo },
+                        client,
+                        signatureInfo: resolvedInfo,
+                      },
+                    });
+                  } catch {}
+                  const bases = Array.from(new Set(['', ...getCloudTargetBases()]));
+                  await Promise.all(
+                    bases.map(async (base) => {
+                      try {
+                        const url = base ? `${base}/api/public-sales/${id}/sign` : `/api/public-sales/${id}/sign`;
+                        await fetch(url, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify(resolvedInfo),
+                        });
+                      } catch {}
+                    })
+                  );
+                  setSignatureInfo(resolvedInfo);
+                  invalidateReadCache('sales');
+                  await queryClient.invalidateQueries({ queryKey: ['sales'] });
+                  toast.success('Assinatura do cadastro vinculada com sucesso!', { id: toastId });
+                } catch {
+                  toast.error('Erro ao vincular assinatura do cadastro.', { id: toastId });
+                }
+              }}
+              className="bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer shadow-sm"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" /> Usar Assinatura do Cadastro
+            </button>
+          )}
         </div>
 
-        {integrity.status === 'modified_after_signature' ? (
-          <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs space-y-3 text-red-950">
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p className="font-bold">Condições financeiras alteradas após a assinatura da v{formalizationSnapshot?.version}</p>
-                <p className="text-red-800">{integrity.description}</p>
-                {integrity.mismatchFields.length > 0 && (
-                  <p className="font-semibold">
-                    Campos divergentes: {integrity.mismatchFields.join(', ')}.
-                  </p>
-                )}
-              </div>
-            </div>
-            <div className="flex flex-wrap gap-2 pt-1">
-              <button
-                type="button"
-                disabled={issuingNewVersion}
-                onClick={handleIssueNewVersion}
-                className="bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-xs font-bold px-4 py-2 rounded-lg cursor-pointer shadow"
-              >
-                {issuingNewVersion ? 'Emitindo...' : `Emitir Nova Versão (v${documentVersion + 1}) e Liberar Reassinatura`}
-              </button>
-              {formalizationSnapshot && (
-                <button
-                  type="button"
-                  onClick={() => setInspectingVersion(formalizationSnapshot)}
-                  className="bg-white hover:bg-red-100 text-red-900 border border-red-300 text-xs font-bold px-3 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Eye className="h-3.5 w-3.5" /> Visualizar v{formalizationSnapshot.version} Assinada
-                </button>
-              )}
-            </div>
-          </div>
-        ) : currentSignatureData ? (
+        {currentSignatureData ? (
           <div className="p-4 bg-emerald-50 border border-emerald-100 rounded-lg text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
               <p className="font-semibold text-emerald-900">
@@ -1523,9 +1551,9 @@ export default function GuaranteeNote() {
               </div>
             </div>
 
-            {integrity.status === 'formalized_valid' && (
-              <p className="text-[11px] text-slate-500 bg-slate-50 p-2.5 rounded-lg border">
-                Esta venda possui uma formalização válida (<strong>v{formalizationSnapshot?.version}</strong>). Caso altere modalidade ou parcelas, será gerada uma nova versão para coleta de nova assinatura, preservando a anterior no histórico.
+            {integrity.status !== 'unsigned' && (
+              <p className="text-[11px] text-emerald-700 bg-emerald-50 p-2.5 rounded-lg border border-emerald-200">
+                Esta venda possui assinatura registrada e formalização ativa (<strong>v{formalizationSnapshot?.version || displayBundle.version}</strong>).
               </p>
             )}
           </div>

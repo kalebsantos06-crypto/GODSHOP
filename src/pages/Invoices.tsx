@@ -9,6 +9,7 @@ import { Link } from 'react-router-dom';
 import { Receipt, CheckCircle2, Clock, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '../lib/utils';
+import { hasSaleSignature } from '../lib/promissoryNote';
 
 export default function Invoices() {
   const { data: sales = [], isLoading: isLoadingSales, refetch: refetchSales } = useQuery({
@@ -68,7 +69,7 @@ export default function Invoices() {
           const iphone = iphones.find(i => i.id === sale.iphone_id);
           const consoleItem = consoles.find(c => c.id === sale.console_id);
           const client = getSaleClient(sale, clients);
-          const isSigned = !!sale.signature_data || !!sale.signed_at;
+          const isSigned = hasSaleSignature(sale);
           const remainingBalance = Math.max(0, Number(sale.sell_price || 0) - Number(sale.down_payment || 0));
           const hasPromissory = ((Number(sale.installments) || 1) > 1 || String(sale.payment_method || '').toLowerCase().includes('promiss')) && remainingBalance > 0.01;
 
