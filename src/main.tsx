@@ -13,10 +13,12 @@ import App from './App.tsx';
 import ErrorBoundary from './components/ErrorBoundary.tsx';
 import './index.css';
 import { pruneLocalStorageQuota } from './utils/imageStorageUtils';
+import { hydrateTableMirrorFromIdb } from './services/tableMirrorIdb';
 
 try {
-  // Auto-purge any stale legacy 5MB quota bloat from localStorage on app startup
+  // Auto-purge only disposable caches/logs (never truncates business records or signatures)
   pruneLocalStorageQuota();
+  void hydrateTableMirrorFromIdb();
 } catch (e) {
   console.warn('[Startup] pruneLocalStorageQuota warning:', e);
 }

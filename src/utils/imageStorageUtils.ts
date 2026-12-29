@@ -111,7 +111,55 @@ export async function compressBase64Image(
 }
 
 /**
- * Emergency pruning function to free up localStorage when quota is reached
+ * Non-destructive helper that removes only redundant joined virtual relation
+ * objects from `db_fallback_sales` (e.g. duplicated `sale.client` blob when
+ * `sale.client_id` already exists). NEVER slices records or removes signatures,
+ * payments, dates, photos, or documents.
+ */
+function compactSalesJsonWithoutDataLoss(raw: string): string | null {
+  try {
+    if (!raw || !raw.startsWith('[')) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+
+    let changed = false;
+    const compacted = parsed.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      let copy: any | null = null;
+      const virtualKeys = [
+        'iphone',
+        'console',
+        'supplier',
+        'installments_list',
+        'first_installment_date_formatted',
+      ];
+      for (const vk of virtualKeys) {
+        if (vk in item) {
+          if (!copy) copy = { ...item };
+          delete copy[vk];
+          changed = true;
+        }
+      }
+      if (item.client && item.client_id) {
+        if (!copy) copy = { ...item };
+        delete copy.client;
+        changed = true;
+      }
+      return copy || item;
+    });
+
+    if (!changed) return null;
+    const result = JSON.stringify(compacted);
+    return result.length < raw.length ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safe pruning function to free up localStorage when quota is reached.
+ * NEVER slices records (sales, clients, products, etc.) and NEVER strips
+ * signatures or payment data.
  */
 export function pruneLocalStorageQuota() {
   if (typeof window === 'undefined' || !window.localStorage) return;
@@ -120,45 +168,36 @@ export function pruneLocalStorageQuota() {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k) continue;
-      // Remove heavy non-essential keys
-      if (k.startsWith('db_fallback_product_photos') || k.startsWith('auto_sent_logs') || k.startsWith('godshop_auto_backup')) {
+      // Remove only disposable caches/logs (actual backups live safely in IndexedDB)
+      if (
+        k.startsWith('db_fallback_product_photos') ||
+        k.startsWith('auto_sent_logs') ||
+        k.startsWith('godshop_auto_backup')
+      ) {
         keysToRemove.push(k);
       }
     }
     for (const k of keysToRemove) {
-      try { localStorage.removeItem(k); } catch (e) {}
+      try { localStorage.removeItem(k); } catch {}
     }
 
-    // Sanitize any array fallback items in localStorage
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith('db_fallback_')) {
-        try {
-          const raw = localStorage.getItem(k);
-          if (raw && raw.length > 30000) {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) {
-              const sliced = parsed.slice(-20).map(item => {
-                if (!item || typeof item !== 'object') return item;
-                const copy = { ...item };
-                delete copy.signature_data;
-                delete copy.witness1_signature;
-                delete copy.witness2_signature;
-                delete copy.photo_base64;
-                return copy;
-              });
-              localStorage.setItem(k, JSON.stringify(sliced));
-            }
-          }
-        } catch (e) {}
+    // Compact redundant virtual relations in db_fallback_sales without dropping any record or signature
+    try {
+      const salesRaw = localStorage.getItem('db_fallback_sales');
+      if (salesRaw && salesRaw.length > 50000) {
+        const compacted = compactSalesJsonWithoutDataLoss(salesRaw);
+        if (compacted) {
+          localStorage.setItem('db_fallback_sales', compacted);
+        }
       }
-    }
-  } catch (e) {}
+    } catch {}
+  } catch {}
 }
 
 /**
  * Safely sets an item in localStorage, catching QuotaExceededError.
- * Auto-prunes and sanitizes heavy cache entries on quota exhaustion.
+ * NEVER slices arrays or strips signatures/documents. Returns false honestly
+ * if the value exceeds localStorage quota so callers can rely on IndexedDB/cloud.
  */
 export function safeSetLocalStorage(key: string, value: string): boolean {
   if (typeof window === 'undefined' || !window.localStorage) {
@@ -169,72 +208,35 @@ export function safeSetLocalStorage(key: string, value: string): boolean {
     localStorage.setItem(key, value);
     return true;
   } catch (err: any) {
-    const isQuotaError = 
-      err?.name === 'QuotaExceededError' || 
+    const isQuotaError =
+      err?.name === 'QuotaExceededError' ||
       err?.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-      err?.code === 22 || 
+      err?.code === 22 ||
       err?.code === 1014;
 
     if (isQuotaError) {
-      // 1. Emergency quota pruning
+      // 1. Prune only disposable bloat (never truncates business records)
       pruneLocalStorageQuota();
 
-      // 2. Sanitize value if it's JSON containing heavy base64 strings or large array
-      let cleanValue = value;
+      // 2. Retry full value as-is
       try {
-        if (value.startsWith('[') && (value.includes('data:image/') || value.length > 20000)) {
-          const parsed = JSON.parse(value);
-          if (Array.isArray(parsed)) {
-            const sanitizedArr = parsed.slice(-20).map(item => {
-              if (!item || typeof item !== 'object') return item;
-              const copy = { ...item };
-              if (typeof copy.signature_data === 'string' && copy.signature_data.length > 100) {
-                copy.signature_data = '[truncated]';
-              }
-              if (typeof copy.witness1_signature === 'string' && copy.witness1_signature.length > 100) {
-                copy.witness1_signature = '[truncated]';
-              }
-              if (typeof copy.witness2_signature === 'string' && copy.witness2_signature.length > 100) {
-                copy.witness2_signature = '[truncated]';
-              }
-              if (typeof copy.photo_base64 === 'string' && copy.photo_base64.length > 100) {
-                copy.photo_base64 = '[truncated]';
-              }
-              return copy;
-            });
-            cleanValue = JSON.stringify(sanitizedArr);
-          }
-        }
-      } catch (e) {}
-
-      // 3. Retry setting item
-      try {
-        localStorage.setItem(key, cleanValue);
+        localStorage.setItem(key, value);
         return true;
-      } catch (retryErr) {
-        // 4. Final attempt: slice array to latest 10 items without heavy fields
-        try {
-          if (cleanValue.startsWith('[')) {
-            const parsed = JSON.parse(cleanValue);
-            if (Array.isArray(parsed)) {
-              const miniArr = parsed.slice(-10).map(item => {
-                if (!item || typeof item !== 'object') return item;
-                const copy = { ...item };
-                delete copy.signature_data;
-                delete copy.witness1_signature;
-                delete copy.witness2_signature;
-                delete copy.photo_base64;
-                return copy;
-              });
-              localStorage.setItem(key, JSON.stringify(miniArr));
-              return true;
-            }
-          }
-        } catch (finalErr) {}
+      } catch {}
+
+      // 3. For db_fallback_sales, remove only redundant joined relations (keeps 100% of records & signatures)
+      if (key === 'db_fallback_sales') {
+        const compacted = compactSalesJsonWithoutDataLoss(value);
+        if (compacted) {
+          try {
+            localStorage.setItem(key, compacted);
+            return true;
+          } catch {}
+        }
       }
     }
 
-    // Gracefully report cloud database fallback mode without throwing/warning repeatedly
+    // Return false honestly so caller persists full data in IndexedDB / cloud DB
     return false;
   }
 }

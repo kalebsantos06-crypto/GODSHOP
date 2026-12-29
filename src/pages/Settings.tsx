@@ -1185,12 +1185,13 @@ export default function Settings() {
               duration: 7000
             });
           }
+          await db.waitForPendingWrites();
           queryClient.invalidateQueries();
-          await db.sales.list().catch(() => {});
-          await db.clients.list().catch(() => {});
+          await db.sales.list({ bypassCache: true }).catch(() => {});
+          await db.clients.list({ bypassCache: true }).catch(() => {});
           setTimeout(() => {
             window.location.reload();
-          }, 600);
+          }, 1200);
         } else {
           toast.error(result.message, {
             description: result.details?.[0],
@@ -1245,14 +1246,15 @@ export default function Settings() {
             duration: 7000
           });
         }
+        await db.waitForPendingWrites();
         queryClient.invalidateQueries();
         setShowPasteModal(false);
         setPasteJsonText('');
-        await db.sales.list().catch(() => {});
-        await db.clients.list().catch(() => {});
+        await db.sales.list({ bypassCache: true }).catch(() => {});
+        await db.clients.list({ bypassCache: true }).catch(() => {});
         setTimeout(() => {
           window.location.reload();
-        }, 600);
+        }, 1200);
       } else {
         toast.error(result.message, {
           description: result.details?.[0],

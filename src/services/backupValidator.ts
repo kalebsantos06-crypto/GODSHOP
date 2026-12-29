@@ -29,7 +29,8 @@ const KNOWN_TABLES = [
   'suppliers', 'clients', 'iphones', 'consoles', 'prices', 'sales',
   'purchases', 'products', 'product_units', 'fiscal_documents', 'fiscal_configs',
   'gifts', 'gift_purchases', 'gift_dispatches', 'accessory_sales', 'product_photos',
-  'notes', 'note_checklist_items', 'note_audio'
+  'notes', 'note_checklist_items', 'note_audio', 'warranty_history',
+  'collection_history', 'collection_snapshots'
 ];
 
 /**
@@ -280,9 +281,15 @@ export function validateBackupIntegrity(rawParsed: any, extraWarnings: string[] 
     }
   }
 
-  // Check store settings & custom payments
+  // Check store settings, custom payments, frequencies & installment counts
   const custom_payments = (rootData.custom_payments && typeof rootData.custom_payments === 'object')
     ? rootData.custom_payments
+    : {};
+  const custom_frequencies = (rootData.custom_frequencies && typeof rootData.custom_frequencies === 'object')
+    ? rootData.custom_frequencies
+    : {};
+  const custom_installments = (rootData.custom_installments && typeof rootData.custom_installments === 'object')
+    ? rootData.custom_installments
     : {};
   const store_settings = (rootData.store_settings && typeof rootData.store_settings === 'object')
     ? rootData.store_settings
@@ -303,6 +310,8 @@ export function validateBackupIntegrity(rawParsed: any, extraWarnings: string[] 
     data: {
       ...normalizedTablesData,
       custom_payments,
+      custom_frequencies,
+      custom_installments,
       store_settings
     }
   };

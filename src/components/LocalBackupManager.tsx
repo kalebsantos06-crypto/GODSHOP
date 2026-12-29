@@ -142,12 +142,22 @@ export const LocalBackupManager: React.FC<LocalBackupManagerProps> = ({
       const result = await backupService.importData(content);
       if (result.success) {
         toast.success(result.message);
+        const warnings = result.details?.filter((d) => d.includes('⚠️')) || [];
+        if (warnings.length > 0) {
+          toast.warning('Aviso de sincronização:', {
+            description: warnings[0],
+            duration: 7000,
+          });
+        }
         setBackupToRestore(null);
         if (onBackupRestored) {
           onBackupRestored();
         }
       } else {
-        toast.error(result.message);
+        toast.error(result.message, {
+          description: result.details?.[0],
+          duration: 8000,
+        });
       }
     } catch (err: any) {
       toast.error('Erro ao restaurar backup: ' + (err?.message || 'Falha desconhecida'));

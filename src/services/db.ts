@@ -17,6 +17,17 @@ import {
   invalidateReadCache,
 } from './smartCache';
 import { ANNUAL_CLOSINGS_STORAGE_KEY, mergeAnnualClosingsStates } from './annualClosingService';
+import {
+  getMirroredTable,
+  setMirroredTable,
+  hydrateTableMirrorFromIdb,
+  waitForPendingTableMirrorWrites,
+  stripRedundantSaleRelations,
+} from './tableMirrorIdb';
+
+if (typeof window !== 'undefined') {
+  void hydrateTableMirrorFromIdb();
+}
 
 let authenticatedUserId: string | null = null;
 let lastKnownUserIdFromRows: string | null = null;
@@ -518,6 +529,27 @@ export const clearLocalDeleteRecord = (table: string, id: string) => {
   }
 };
 
+export const clearLocalDeleteRecords = (table: string, ids: string[]) => {
+  try {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    const key = `db_deleted_${table}`;
+    const existing = getCachedLocalJson<string[]>(key, []);
+    if (existing.length === 0) return;
+    const removeSet = new Set(ids.filter(Boolean));
+    const filtered = existing.filter(item => !removeSet.has(item));
+    if (filtered.length !== existing.length) {
+      const serialized = JSON.stringify(filtered);
+      try {
+        localStorage.setItem(key, serialized);
+      } catch {}
+      primeCachedLocalJson(key, serialized, filtered);
+      invalidateReadCache(table);
+    }
+  } catch (e) {
+    console.warn('Error clearing local delete records:', e);
+  }
+};
+
 export const getLocalDeletedIds = (table: string): string[] => {
   try {
     return getCachedLocalJson<string[]>(`db_deleted_${table}`, []);
@@ -526,10 +558,43 @@ export const getLocalDeletedIds = (table: string): string[] => {
   }
 };
 
+const getKnownClientIdSet = (): Set<string> | undefined => {
+  const mirrored = getMirroredTable('clients');
+  if (Array.isArray(mirrored) && mirrored.length > 0) {
+    return new Set(mirrored.filter((c: any) => c?.id).map((c: any) => String(c.id)));
+  }
+  const lsClients = getCachedLocalJson<any[]>('db_fallback_clients', []);
+  if (Array.isArray(lsClients) && lsClients.length > 0) {
+    return new Set(lsClients.filter((c: any) => c?.id).map((c: any) => String(c.id)));
+  }
+  return undefined;
+};
+
 const getLocalData = (table: string): any[] => {
   try {
-    const items = getCachedLocalJson<any[]>(`db_fallback_${table}`, []);
-    if (!Array.isArray(items) || items.length === 0) return [];
+    const mirrored = getMirroredTable(table);
+    const lsItems = getCachedLocalJson<any[]>(`db_fallback_${table}`, []);
+    let items: any[] = [];
+
+    if (Array.isArray(mirrored) && mirrored.length > 0) {
+      if (Array.isArray(lsItems) && lsItems.length > 0) {
+        // Prefer full mirrored rows while preserving any extra IDs present only in localStorage
+        const byId = new Map<string, any>();
+        for (const it of lsItems) {
+          if (it?.id) byId.set(String(it.id), it);
+        }
+        for (const it of mirrored) {
+          if (it?.id) byId.set(String(it.id), it);
+        }
+        items = Array.from(byId.values());
+      } else {
+        items = mirrored;
+      }
+    } else if (Array.isArray(lsItems)) {
+      items = lsItems;
+    }
+
+    if (items.length === 0) return [];
     const deletedIds = getLocalDeletedIds(table);
     if (deletedIds.length > 0) {
       const deletedSet = new Set(deletedIds);
@@ -556,70 +621,66 @@ const scheduleCloudPush = (delayMs = 550) => {
 
 const sanitizeForLocalStorage = (table: string, data: any[]): any[] => {
   if (!Array.isArray(data)) return [];
-  
-  // Increase limit for important tables
-  const limit = (table === 'sales' || table === 'clients' || table === 'iphones') ? 200 : 100;
-  const sliced = data.slice(-limit);
-  
-  return sliced.map(item => {
-    if (!item) return item;
-    const copy = { ...item };
-    
-    if (table === 'product_photos') {
-      if (copy.photo_base64 && typeof copy.photo_base64 === 'string' && copy.photo_base64.length > 500) {
-        copy.photo_base64 = '[truncated]';
-      }
+
+  // NEVER slice business records; only compact redundant joined relations in sales
+  // and oversized thumbnails in disposable product_photos.
+  const baseRows =
+    table === 'sales'
+      ? stripRedundantSaleRelations(table, data, getKnownClientIdSet())
+      : data;
+
+  if (table !== 'product_photos') return baseRows;
+
+  return baseRows.map(item => {
+    if (!item || typeof item !== 'object') return item;
+    if (item.photo_base64 && typeof item.photo_base64 === 'string' && item.photo_base64.length > 500) {
+      return { ...item, photo_base64: '[truncated]' };
     }
-    return copy;
+    return item;
   });
 };
 
-const setLocalData = (table: string, data: any[], skipBroadcast = false) => {
+const setLocalData = (table: string, data: any[], skipBroadcast = false): Promise<void> => {
+  const fullData = Array.isArray(data) ? data : [];
+  // 1. ALWAYS persist the 100% full, unsliced table in memory + IndexedDB
+  const mirrorPromise = setMirroredTable(table, fullData);
+
   try {
     const storageKey = `db_fallback_${table}`;
-    const sanitized = sanitizeForLocalStorage(table, data);
-    let currentData = sanitized;
-    let jsonStr = JSON.stringify(currentData);
+    const compacted = sanitizeForLocalStorage(table, fullData);
+    const jsonStr = JSON.stringify(compacted);
 
     const existingRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(storageKey) : null;
     if (existingRaw === jsonStr) {
-      primeCachedLocalJson(storageKey, jsonStr, currentData);
+      primeCachedLocalJson(storageKey, jsonStr, compacted);
       if (!skipBroadcast) {
         invalidateReadCache(table);
         broadcastLocalChange(table);
         scheduleCloudPush();
       }
-      return;
+      return mirrorPromise;
     }
 
-    let saved = safeSetLocalStorage(storageKey, jsonStr);
-    
-    // If saving failed due to storage limits, try to reduce the amount of data progressively
-    if (!saved && sanitized.length > 20) {
-      currentData = [...sanitized];
-      while (!saved && currentData.length > 10) {
-        // Remove 20% oldest items and try again
-        const toRemove = Math.max(5, Math.floor(currentData.length * 0.2));
-        currentData = currentData.slice(toRemove);
-        jsonStr = JSON.stringify(currentData);
-        saved = safeSetLocalStorage(storageKey, jsonStr);
-      }
-    }
-
+    // Attempt to save full (relation-compacted, unsliced) array to localStorage
+    const saved = safeSetLocalStorage(storageKey, jsonStr);
     if (saved) {
-      primeCachedLocalJson(storageKey, jsonStr, currentData);
+      primeCachedLocalJson(storageKey, jsonStr, compacted);
     } else {
+      // localStorage is full (common on Android WebView ~5MB cap); DO NOT slice records!
+      // Full lossless copy is already safely stored in memory + IndexedDB mirror.
       invalidateCachedLocalJson(storageKey);
     }
-    
+
     if (!skipBroadcast) {
       invalidateReadCache(table);
       broadcastLocalChange(table);
       scheduleCloudPush();
     }
   } catch (e) {
-    // Handled silently
+    // Full copy remains safely in memory + IndexedDB mirror
   }
+
+  return mirrorPromise;
 };
 
 const isConnectionError = (_err: any): boolean => {
@@ -2078,12 +2139,12 @@ export const db = {
     };
   },
   storageHelper: {
-    getTables: () => ['prices', 'clients', 'suppliers', 'iphones', 'consoles', 'sales', 'purchases', 'products', 'product_units', 'fiscal_documents', 'fiscal_configs'],
+    getTables: () => [...ALL_APP_TABLES],
     getTableData: (table: string) => getLocalData(table),
     clearTable: (table: string) => setLocalData(table, []),
     saveTable: (table: string, data: any[]) => setLocalData(table, data),
     getAllStorageInfo: () => {
-      const tables = ['prices', 'clients', 'suppliers', 'iphones', 'consoles', 'sales', 'purchases', 'products', 'product_units', 'fiscal_documents', 'fiscal_configs'];
+      const tables = ['prices', 'clients', 'suppliers', 'iphones', 'consoles', 'sales', 'purchases', 'products', 'product_units', 'fiscal_documents', 'fiscal_configs', 'collection_history', 'collection_snapshots', 'notes', 'note_audio', 'warranty_history'];
       return tables.map(t => ({
         name: t,
         count: getLocalData(t).length,
@@ -2091,6 +2152,12 @@ export const db = {
       }));
     }
   },
+  hydrateLocalMirror: async () => hydrateTableMirrorFromIdb(),
+  setFullLocalTable: async (table: string, data: any[], skipBroadcast = true) => {
+    await setLocalData(table, data, skipBroadcast);
+  },
+  clearLocalDeleteRecords: (table: string, ids: string[]) => clearLocalDeleteRecords(table, ids),
+  waitForPendingWrites: async () => waitForPendingTableMirrorWrites(),
   prices: {
     list: async (options?: { bypassCache?: boolean }) => {
       return runCoalescedRead('prices:list', async () => {
